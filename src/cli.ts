@@ -37,7 +37,7 @@ const fmtMs = (ms?: number) =>
 const program = new Command()
   .name("vkube")
   .description("Snapshot, fork, roll back, and hibernate multi-VM k3s clusters on Virtax")
-  .option("--api <url>", "Virtax API endpoint (defaults to $VIRTAX_API)")
+  .option("--api <url>", "Virtax API endpoint (defaults to $VIRTAX_API or 172.31.255.251)")
   .option("--key <secret>", "Virtax API key (defaults to $VIRTAX_API_KEY)")
   .option("--state <file>", "Path to local state.json");
 

@@ -1,6 +1,9 @@
 {
-  "name": "@sahilgupta09/vkube",
-  "version": "0.1.0",
+  "name": "vkube-cli",
+  "version": "0.1.1",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Snapshot, fork, roll back, and hibernate entire multi-VM k3s clusters on Virtax — with live shared-RAM visibility.",
   "license": "MIT",
   "repository": {
@@ -8,7 +11,15 @@
     "url": "git+https://github.com/Sahil-Gupta584/vkube.git"
   },
   "homepage": "https://github.com/Sahil-Gupta584/vkube#readme",
-  "keywords": ["virtax", "kubernetes", "k3s", "microvm", "snapshot", "fork", "cli"],
+  "keywords": [
+    "virtax",
+    "kubernetes",
+    "k3s",
+    "microvm",
+    "snapshot",
+    "fork",
+    "cli"
+  ],
   "type": "module",
   "bin": {
     "vkube": "./dist/src/cli.js"

@@ -6,19 +6,17 @@ export interface VirtaxConnection {
   readonly close: () => Promise<void>;
 }
 
+export const DEFAULT_VIRTAX_API = "172.31.255.251";
+
 /**
- * Connects to a live Virtax cluster (`VIRTAX_API` + `VIRTAX_API_KEY` or explicit flags).
+ * Connects to a live Virtax cluster (`VIRTAX_API` + `VIRTAX_API_KEY`, explicit flags,
+ * or default single-node control address `172.31.255.251`, API port `7400`).
  */
 export async function openVirtax(options: {
   endpoint?: string;
   apiKey?: string;
-}): Promise<VirtaxConnection> {
-  const endpoint = options.endpoint ?? process.env["VIRTAX_API"];
-  if (!endpoint) {
-    throw new Error(
-      "Missing Virtax API endpoint. Set VIRTAX_API (e.g. https://api.example.com) or pass --api.",
-    );
-  }
+} = {}): Promise<VirtaxConnection> {
+  const endpoint = options.endpoint ?? process.env["VIRTAX_API"] ?? DEFAULT_VIRTAX_API;
   const apiKey = options.apiKey ?? process.env["VIRTAX_API_KEY"];
   const client = await connect({
     endpoint,
