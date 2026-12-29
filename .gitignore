@@ -1,0 +1,7 @@
+node_modules
+dist
+.vkube
+*.log
+.env
+.env.*
+!.env.example

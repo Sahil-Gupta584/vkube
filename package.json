@@ -1,0 +1,40 @@
+{
+  "name": "vkube",
+  "version": "0.1.0",
+  "description": "Snapshot, fork, roll back, and hibernate entire multi-VM k3s clusters on Virtax — with vxtop live shared-RAM visibility.",
+  "type": "module",
+  "bin": {
+    "vkube": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build": "npm run build:server && npm run build:web",
+    "build:server": "tsc -p tsconfig.json",
+    "build:web": "vite build",
+    "dev:web": "vite",
+    "start": "node dist/src/cli.js ui",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "test": "tsx --test test/*.test.ts",
+    "bench": "tsx bench/bench.ts"
+  },
+  "dependencies": {
+    "commander": "^13.1.0",
+    "virtax": "^0.1.19"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tailwindcss": "^4.1.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.3.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
