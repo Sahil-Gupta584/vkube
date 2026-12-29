@@ -1,11 +1,24 @@
 {
   "name": "vkube",
   "version": "0.1.0",
-  "description": "Snapshot, fork, roll back, and hibernate entire multi-VM k3s clusters on Virtax — with vxtop live shared-RAM visibility.",
+  "description": "Snapshot, fork, roll back, and hibernate entire multi-VM k3s clusters on Virtax — with live shared-RAM visibility.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Sahil-Gupta584/vkube.git"
+  },
+  "homepage": "https://github.com/Sahil-Gupta584/vkube#readme",
+  "keywords": ["virtax", "kubernetes", "k3s", "microvm", "snapshot", "fork", "cli"],
   "type": "module",
   "bin": {
     "vkube": "./dist/src/cli.js"
   },
+  "files": [
+    "dist/src",
+    "dist/web",
+    "guest",
+    "README.md"
+  ],
   "scripts": {
     "build": "npm run build:server && npm run build:web",
     "build:server": "tsc -p tsconfig.json",
@@ -14,7 +27,8 @@
     "start": "node dist/src/cli.js ui",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "tsx --test test/*.test.ts",
-    "bench": "tsx bench/bench.ts"
+    "bench": "tsx bench/bench.ts",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "dependencies": {
     "commander": "^13.1.0",
