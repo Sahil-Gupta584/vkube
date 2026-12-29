@@ -1,5 +1,5 @@
 {
-  "name": "vkube",
+  "name": "@sahilgupta09/vkube",
   "version": "0.1.0",
   "description": "Snapshot, fork, roll back, and hibernate entire multi-VM k3s clusters on Virtax — with live shared-RAM visibility.",
   "license": "MIT",
