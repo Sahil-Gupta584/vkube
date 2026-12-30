@@ -189,9 +189,49 @@ program
     });
   });
 
+const fmtGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+
+function printClusterDetails(
+  c: {
+    name: string;
+    status: string;
+    networkId: string;
+    parentCluster?: string | undefined;
+    parentSnapshotName?: string | undefined;
+    k3sVersion: string;
+    kubeconfigPath?: string | undefined;
+    nodes: readonly {
+      logicalName: string;
+      role: string;
+      machineId: string;
+      ip?: string | undefined;
+      phase: string;
+      cpus: number;
+      memoryBytes: number;
+    }[];
+  },
+  snapshots: readonly { name: string; clusterName: string; captureMs: number; pinned: boolean }[],
+): void {
+  const parent = c.parentCluster ? ` <- ${c.parentCluster}@${c.parentSnapshotName ?? "latest"}` : "";
+  console.log(`${c.name}  [${c.status}]  ${c.nodes.length} nodes  ${c.networkId}${parent}`);
+  for (const n of c.nodes) {
+    const ip = n.ip ?? "—";
+    console.log(
+      `  ├─ ${n.logicalName.padEnd(6)} ${n.role.padEnd(7)} [${n.phase}]  ${ip.padEnd(13)} ${n.cpus}c / ${fmtGiB(n.memoryBytes)}  ${n.machineId}`,
+    );
+  }
+  const ownSnaps = snapshots.filter((s) => s.clusterName === c.name);
+  if (ownSnaps.length > 0) {
+    const list = ownSnaps
+      .map((s) => `${s.name} (${fmtMs(s.captureMs)}${s.pinned ? ", pinned" : ""})`)
+      .join(", ");
+    console.log(`  └─ snapshots: ${list}`);
+  }
+}
+
 program
   .command("ls")
-  .description("List clusters, snapshots, and RAM summary")
+  .description("List clusters, VMs, snapshots, and RAM summary")
   .action(async () => {
     const opts = program.opts<GlobalOpts>();
     await withEngine(opts, async (engine, close) => {
@@ -202,8 +242,7 @@ program
           return;
         }
         for (const c of state.clusters) {
-          const parent = c.parentCluster ? ` <- ${c.parentCluster}@${c.parentSnapshotName}` : "";
-          console.log(`${c.name}  [${c.status}]  ${c.nodes.length} nodes  ${c.networkId}${parent}`);
+          printClusterDetails(c, state.snapshots);
         }
         const savedGiB = (state.ram.savedBytes / 1024 ** 3).toFixed(2);
         console.log(`\nRAM source: ${state.ram.source} · Saved: ${savedGiB} GiB (${Math.round(state.ram.savingsRatio * 100)}%)`);
@@ -214,8 +253,31 @@ program
   });
 
 program
+  .command("get")
+  .alias("inspect")
+  .argument("<cluster>", "Cluster name")
+  .description("Show VMs, snapshots, network, and kubeconfig for one cluster")
+  .action(async (clusterName: string) => {
+    const opts = program.opts<GlobalOpts>();
+    await withEngine(opts, async (engine, close) => {
+      try {
+        const state = await engine.getState();
+        const c = state.clusters.find((x) => x.name === clusterName);
+        if (!c) {
+          throw new Error(`Cluster "${clusterName}" not found.`);
+        }
+        printClusterDetails(c, state.snapshots);
+        console.log(`  k3s:        ${c.k3sVersion}`);
+        if (c.kubeconfigPath) console.log(`  kubeconfig: ${c.kubeconfigPath}`);
+      } finally {
+        await close();
+      }
+    });
+  });
+
+program
   .command("ui")
-  .description("Start the vkube API + vxtop live web console")
+  .description("Start the vkube API + live web console")
   .option("-p, --port <port>", "HTTP port", "3847")
   .option("--host <host>", "Bind host", "127.0.0.1")
   .action(async (cmdOpts) => {
@@ -227,7 +289,7 @@ program
         host: cmdOpts.host,
         staticDir: WEB_DIR,
       });
-      console.log(`vxtop console running at ${srv.url}`);
+      console.log(`vkube console running at ${srv.url}`);
 
       const shutdown = async () => {
         await srv.close();
