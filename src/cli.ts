@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { Command } from "commander";
+import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { VKubeEngine } from "./cluster.js";
@@ -9,6 +10,9 @@ import { openVirtax } from "./virtax.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = resolve(__dirname, "..", "web");
+const PKG_VERSION = JSON.parse(
+  readFileSync(resolve(__dirname, "..", "..", "package.json"), "utf8"),
+).version as string;
 
 interface GlobalOpts {
   api?: string;
@@ -36,6 +40,7 @@ const fmtMs = (ms?: number) =>
 
 const program = new Command()
   .name("vkube")
+  .version(PKG_VERSION, "-v, --version", "Show vkube CLI version")
   .description("Snapshot, fork, roll back, and hibernate multi-VM k3s clusters on Virtax")
   .option("--api <url>", "Virtax API endpoint (defaults to $VIRTAX_API or 172.31.255.251)")
   .option("--key <secret>", "Virtax API key (defaults to $VIRTAX_API_KEY)")
