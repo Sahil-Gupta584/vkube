@@ -3,6 +3,7 @@ import {
   CoreV1Api,
   KubeConfig,
   PatchStrategy,
+  StorageV1Api,
   setHeaderOptions,
   type V1Node,
   type V1Pod,
@@ -10,6 +11,7 @@ import {
 } from "@kubernetes/client-node";
 import { failed, id, type Client, type Machine, type MachineId, type NetworkId, type SecretRef } from "virtax";
 import { KubeletApi } from "./kubeletApi.js";
+import { Volumes } from "./volumes.js";
 import { POD_ROLE, planMachine, podStatusFor, referencedObjects, statusKey, type PodRefs } from "./translate.js";
 
 export interface VKubeletOptions {
@@ -52,6 +54,7 @@ function podKey(pod: V1Pod): string {
 export class VKubelet {
   private readonly core: CoreV1Api;
   private readonly coordination: CoordinationV1Api;
+  private readonly volumes: Volumes;
   private readonly nodeName: string;
   private readonly log: (line: string) => void;
   /** Pod uid → work under way for it (making or removing its machine). */
@@ -74,6 +77,7 @@ export class VKubelet {
     this.coordination = kubeconfig.makeApiClient(CoordinationV1Api);
     this.nodeName = opts.nodeName ?? "virtax";
     this.log = opts.log ?? ((line) => console.log(`[vkubelet] ${line}`));
+    this.volumes = new Volumes(client, this.core, kubeconfig.makeApiClient(StorageV1Api), opts.clusterName, this.log);
   }
 
   async start(): Promise<void> {
@@ -94,6 +98,9 @@ export class VKubelet {
     this.every(NODE_STATUS_EVERY_MS, () => this.writeNodeStatus());
     this.every(RECONCILE_EVERY_MS, () => this.reconcile());
     this.log(`node ${this.nodeName} registered; pods scheduled on it run as Virtax machines`);
+    await this.volumes.ensureStorageClass().catch((error) =>
+      this.log(`storage class not made (PVCs won't be provisioned): ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`),
+    );
     if (this.opts.controlMachineId) {
       this.api = new KubeletApi(this.client, {
         clusterName: this.opts.clusterName,
@@ -226,6 +233,9 @@ export class VKubelet {
   // ---- pods ---------------------------------------------------------------------------
 
   private async reconcile(): Promise<void> {
+    await this.volumes.reconcile().catch((error) =>
+      this.log(`volumes: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`),
+    );
     const [podList, machines, services] = await Promise.all([
       this.core.listPodForAllNamespaces({ fieldSelector: `spec.nodeName=${this.nodeName}` }),
       this.client.machine.list({
@@ -339,6 +349,14 @@ export class VKubelet {
       return;
     }
     const { plan } = planned;
+    // PVC volumes: their Virtax disks, once the claims are bound (Kubernetes shows the pod as
+    // ContainerCreating meanwhile, as for a volume being attached).
+    const vols = await this.volumes.devicesFor(pod);
+    if ("waiting" in vols) {
+      this.failures.set(uid, { reason: "ContainerCreating", message: vols.waiting, retryAt: Date.now() + 3_000 });
+      await this.writeStatus(pod, undefined, { reason: "ContainerCreating", message: vols.waiting });
+      return;
+    }
     await this.writeStatus(pod, undefined, { reason: "ContainerCreating" });
     const started = Date.now();
     try {
@@ -370,14 +388,16 @@ export class VKubelet {
           ? { files: plan.files.map((f) => ({ path: f.path, secret: this.client.secret.ref(store, f.storeKey), mode: f.mode })) }
           : {}),
         whenItEnds: plan.whenItEnds,
-        devices: [this.client.machine.device.net({ name: "eth0", network: this.opts.networkId })],
+        devices: [this.client.machine.device.net({ name: "eth0", network: this.opts.networkId }), ...vols.devices],
       });
       this.failures.delete(uid);
       this.log(`${podKey(pod)}: made machine ${plan.name} from ${plan.image} in ${Date.now() - started} ms`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const reason = /image|registry|manifest|pull/i.test(message) ? "ErrImagePull" : "CreateContainerError";
-      this.failures.set(uid, { reason, message, retryAt: Date.now() + RETRY_AFTER_MS });
+      // A data disk still held by the pod's previous VM is let go within seconds: retry soon.
+      const soon = failed(error, "conflict");
+      this.failures.set(uid, { reason, message, retryAt: Date.now() + (soon ? 3_000 : RETRY_AFTER_MS) });
       this.written.delete(uid);
       await this.writeStatus(pod, undefined, { reason, message });
     }
@@ -404,7 +424,8 @@ export class VKubelet {
       if (machine.phase === "running" || machine.phase === "paused") {
         await this.client.machine.stop(machine.id, { wait: true });
       }
-      await this.client.machine.remove(machine.id, { disks: "all" });
+      // Only the boot disk: a PVC's disk outlives the pod and is removed with its PV.
+      await this.client.machine.remove(machine.id, { disks: "boot" });
     } catch (error) {
       if (!failed(error, "missing")) throw error;
     } finally {

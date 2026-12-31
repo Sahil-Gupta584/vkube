@@ -15,7 +15,7 @@ Status: `[ ]` todo · `[x]` done · `[!]` stuck, needs a discussion (see its not
 
 ## Should have
 7. [x] **`kubectl logs`** through a relay in the control VM (a VM can't open connections to dull-seal). *Live: 10/10 (logs, `--tail`, `--timestamps`, `-f`, a missing pod fails cleanly, the kubelet port refuses clients without the API server's certificate, after a vkubelet restart, in a fork, after sleep/wake). Found and fixed: the relay's start script killed itself (`pkill -f` matched its own command line); `create` now waits for the default service account, without which the first pod is refused.*
-8. [ ] **Secrets and ConfigMaps** → Virtax secret stores, given to the pod VM as env vars and files.
+8. [x] **Secrets and ConfigMaps** → Virtax secret stores, given to the pod VM as env vars and files. *Live: 9/9 (secretKeyRef/configMapKeyRef/envFrom values reach env, Secret and ConfigMap volumes become files, `defaultMode: 0400` kept, the secret value never appears in the VM's plain variables, a missing Secret gives `CreateContainerConfigError` and the pod starts once it exists, the pod's store is removed with the pod).*
 9. [ ] **PVC → Virtax disk**, attached to the pod VM at its `mountPath`.
 
 ## Nice to have

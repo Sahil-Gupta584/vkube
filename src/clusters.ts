@@ -25,6 +25,8 @@ export interface SnapshotRecord {
     readonly labels: Readonly<Record<string, string>>;
     readonly pointId: string;
   }[];
+  /** Copies of the cluster's PVC disks that no VM had plugged in (so no point holds them). */
+  readonly disks?: readonly { readonly diskId: string; readonly labels: Readonly<Record<string, string>> }[];
 }
 
 /** A vkube cluster: one control-plane VM, and vkubelet running every pod as its own VM. */
@@ -212,6 +214,12 @@ export class Clusters {
     for (const s of cluster.snapshots ?? []) {
       for (const m of s.machines) await this.client.point.remove(id.point(m.pointId)).catch(() => undefined);
     }
+    // PVC disks (plugged into no VM any more) and the snapshots' disk copies.
+    const leftover = [
+      ...(await this.client.disk.list({ labels: { "vkube.cluster": name } })),
+      ...(await this.client.disk.list({ labels: { "vkube.snapshot.of": name } })),
+    ];
+    for (const d of leftover.filter((d) => !d.frozen)) await this.client.disk.remove(d.id).catch(() => undefined);
     await this.client.network.remove(id.network(cluster.networkId)).catch(() => undefined);
     await rm(cluster.kubeconfigPath, { force: true });
     await rm(this.envFile(name), { force: true });

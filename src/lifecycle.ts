@@ -78,7 +78,26 @@ export async function save(clusters: Clusters, name: string, snapName: string): 
           };
         }),
       );
-      return { name: snapName, createdAt: new Date().toISOString(), captureMs: Date.now() - start, machines: points };
+      // PVC disks no running VM has plugged in aren't in any point: copy them too.
+      const plugged = new Set(machines.flatMap((m) => m.devices.flatMap((d) => (d.kind === "block" ? [d.disk] : []))));
+      const loose = (await clusters.client.disk.list({ labels: { "vkube.cluster": name } })).filter(
+        (d) => !d.frozen && d.labels?.["vkube.pvc.uid"] && !plugged.has(d.id),
+      );
+      const looseCopies = await Promise.all(
+        loose.map(async (d) => {
+          const { ["vkube.cluster"]: _c, ...rest } = d.labels ?? {};
+          const labels = { ...rest, "vkube.snapshot.of": name, "vkube.snapshot": snapName };
+          const copy = await retryConflict(() => clusters.client.disk.copy(d.id, { labels }, { wait: true }));
+          return { diskId: copy.id, labels };
+        }),
+      );
+      return {
+        name: snapName,
+        createdAt: new Date().toISOString(),
+        captureMs: Date.now() - start,
+        machines: points,
+        ...(looseCopies.length > 0 ? { disks: looseCopies } : {}),
+      };
     } catch (error) {
       await Promise.all(taken.map((p) => clusters.client.point.remove(id.point(p)).catch(() => undefined)));
       throw error;
@@ -128,8 +147,10 @@ export async function fork(
           } else if (d.name !== "boot") {
             const from = point.disks[d.name];
             if (!from) continue;
+            // Keep the disk's labels (a PVC disk is found by its PVC's uid), as the fork's.
+            const fromLabels = (await client.disk.get(from)).labels ?? {};
             const copy = await retryConflict(() =>
-              client.disk.copy(from, { labels: { "vkube.cluster": dstName } }, { wait: true }),
+              client.disk.copy(from, { labels: { ...fromLabels, "vkube.cluster": dstName } }, { wait: true }),
             );
             disks.push(copy.id);
             devices.push(client.machine.device.block({ name: d.name, disk: copy.id, ...(d.mountAt ? { mountAt: d.mountAt } : {}) }));
@@ -150,6 +171,14 @@ export async function fork(
 
     const control = started.find((s) => s.sm.role === "control");
     if (!control) throw new Error(`Snapshot "${snap.name}" has no control-plane VM.`);
+    // PVC disks no pod had plugged in when the snapshot was taken.
+    for (const sd of snap.disks ?? []) {
+      const { ["vkube.snapshot.of"]: _of, ["vkube.snapshot"]: _snap, ...labels } = sd.labels;
+      const copy = await retryConflict(() =>
+        client.disk.copy(id.disk(sd.diskId), { labels: { ...labels, "vkube.cluster": dstName } }, { wait: true }),
+      );
+      disks.push(copy.id);
+    }
     await Promise.all(started.map((s) => clusters.untilRunning(s.machine.id)));
     const ip = await clusters.settledIp(control.machine.id);
     await restartControlPlane({ client, machineId: control.machine.id, clusterName: dstName, token: src.token, ip });
