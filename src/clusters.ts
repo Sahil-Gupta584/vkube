@@ -273,7 +273,9 @@ export class Clusters {
         const node = await core.readNode({ name: "virtax" });
         const ready = node.status?.conditions?.find((c) => c.type === "Ready");
         const beat = ready?.lastHeartbeatTime ? new Date(ready.lastHeartbeatTime).getTime() : 0;
-        if (ready?.status === "True" && beat >= since) return;
+        // Pods can't be made before the service account controller has made "default".
+        const sa = await core.readNamespacedServiceAccount({ name: "default", namespace: "default" }).then(() => true, () => false);
+        if (ready?.status === "True" && beat >= since && sa) return;
       } catch {
         // Not registered or not reachable yet.
       }
