@@ -807,8 +807,7 @@ export class VKubeEngine {
       created.machines.push(createdMachine.id);
 
       const running = await this.client.machine.until(createdMachine.id, "running");
-      const nodeIp = ipOf(running);
-      if (!nodeIp) throw new Error(`Machine ${running.id} has no address on ${networkId}.`);
+      const nodeIp = await this.settledIp(running.id);
       if (snapNode.role === "server") serverIp = nodeIp;
       if (!serverIp) throw new Error(`Snapshot "${snapshot.name}" has no server node.`);
 
@@ -839,6 +838,29 @@ export class VKubeEngine {
     }
 
     return out;
+  }
+
+  /**
+   * The address of a machine started from a point, once Virtax and the guest agree on it.
+   * Right after the start, the guest can still hold the point's (the parent's) address, and
+   * starting k3s then would register the node under the parent's IP.
+   */
+  private async settledIp(machineId: MachineId): Promise<string> {
+    let last = "";
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const m = await this.client.machine.get(machineId);
+      const apiIp = ipOf(m);
+      const res = await this.client.machine.exec(machineId, [
+        "sh",
+        "-c",
+        "ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1 | head -n 1",
+      ]);
+      const guestIp = new TextDecoder().decode(res.output).trim();
+      if (apiIp && apiIp === guestIp) return apiIp;
+      last = `Virtax says ${apiIp ?? "none"}, the guest has ${guestIp || "none"}`;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    throw new Error(`Machine ${machineId} has no settled address: ${last}.`);
   }
 
   /** Removes what a failed operation made: its machines with their disks, loose disks, its network. */

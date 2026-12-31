@@ -55,6 +55,8 @@ const MOUNT_CGROUP = [
 
 function serverCommand(p: { token: string; nodeName: string; nodeIp: string; clusterName: string }): string {
   return [
+    // A login shell sets XDG_RUNTIME_DIR=/run/user/0, which does not exist here; runc then fails every `kubectl exec`.
+    `unset XDG_RUNTIME_DIR`,
     `export K3S_TOKEN=${sq(p.token)}`,
     `setsid /usr/local/bin/k3s server \\`,
     `  --snapshotter=native \\`,
@@ -73,6 +75,7 @@ function serverCommand(p: { token: string; nodeName: string; nodeIp: string; clu
 
 function agentCommand(p: { token: string; nodeName: string; nodeIp: string; serverIp: string }): string {
   return [
+    `unset XDG_RUNTIME_DIR`,
     `export K3S_URL=${sq(`https://${p.serverIp}:6443`)} K3S_TOKEN=${sq(p.token)}`,
     `setsid /usr/local/bin/k3s agent \\`,
     `  --snapshotter=native \\`,
