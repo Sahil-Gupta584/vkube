@@ -77,6 +77,7 @@ vkube destroy copy && vkube destroy demo
 | `vkube fork <name> <new> [--from <snapshot>]` | Copy the running cluster onto a new isolated network, with its own vkubelet |
 | `vkube sleep <name>` / `vkube wake <name>` | Hibernate every VM (no CPU or RAM used) / wake them |
 | `vkube ls` | Clusters, their VMs, vkubelet's state, snapshots and parents |
+| `vkube expose <name> [--via host:port]` | A Virtax public port to the API server, and a kubeconfig for other computers |
 | `vkube kubeconfig <name>` | The kubeconfig's path |
 | `vkube destroy <name>` (`delete`, `down`) | Removes vkubelet, every VM, disk and snapshot of the cluster, and its network |
 
@@ -122,7 +123,12 @@ and PVCs (data survives the pod being replaced; a fork has its own copy of the d
 - A Service's port must be the container's port (Services are DNS names, not a proxy), and
   ClusterIPs don't route anywhere: use the names.
 - `kubectl attach`, `port-forward` and `cp`; NetworkPolicy; DaemonSets.
-- vkubelet runs on the Virtax server, and kubectl reaches the cluster from there.
+- `kubectl logs` of a finished pod: Virtax keeps a VM's logs only while it runs.
+- Auto-sleeping idle pods: needs a Virtax host with `--wakes` and a DNS name (see TASKS.md).
+
+`vkube expose <name>` gives the API server a Virtax public port and writes a kubeconfig for
+other computers (`--via host:port` when they reach it through a forward). Without it, kubectl
+runs on the Virtax server.
 
 ## Built during the hackathon
 

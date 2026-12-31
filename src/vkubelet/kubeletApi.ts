@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:https";
 import { connect, type AddressInfo } from "node:net";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { CoreV1Api } from "@kubernetes/client-node";
-import { id, type Client, type MachineId } from "virtax";
+import { failed, id, type Client, type MachineId } from "virtax";
 import { execShell } from "../k3s.js";
 import { handleExec } from "./exec.js";
 import { RELAY_PATH, RELAY_PY, RELAY_TUNNEL_PORT, START_RELAY, makeServingCert } from "./relay.js";
@@ -173,6 +173,13 @@ export class KubeletApi {
     } catch (error) {
       if (res.headersSent) {
         res.end();
+        return;
+      }
+      if (failed(error, "conflict")) {
+        // Virtax serves a machine's logs only while it runs; a finished pod's VM has stopped.
+        res.writeHead(400, { "content-type": "text/plain" }).end(
+          "the pod's VM has stopped, and Virtax keeps a VM's logs only while it runs\n",
+        );
         return;
       }
       const code = (error as { code?: number }).code === 404 ? 404 : 500;
