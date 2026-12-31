@@ -20,6 +20,36 @@ Virtax lets you snapshot and clone **one** VM — but real Kubernetes (`k3s`) ap
 
 ---
 
+## Pods as VMs (`vkube up`)
+
+`vkube up <name>` makes one Virtax VM that runs only the Kubernetes control plane (k3s without a kubelet), and starts **vkubelet**, a virtual kubelet that registers the node `virtax`. Every pod the scheduler puts on that node runs as **its own Virtax VM**, booted from the pod's image. After `up`, you use plain `kubectl`:
+
+```bash
+node dist/src/cli.js up demo                       # control plane + vkubelet, ~26 s
+export KUBECONFIG=~/.vkube/kubeconfigs/demo.yaml
+kubectl create deployment web --image=nginx:alpine --replicas=2   # 2 VMs, Running in ~15 s
+kubectl expose deployment web --port=80            # pods reach it as http://web (Virtax DNS names)
+kubectl scale deployment web --replicas=3          # a 3rd VM
+kubectl delete pod <one>                           # its VM goes, the Deployment makes a new one
+node dist/src/cli.js down demo                     # removes every VM of the cluster
+```
+
+| Kubernetes | Virtax |
+|---|---|
+| Pod (one container) | A machine from the container's image |
+| `command`, `args`, `env` | The machine's command, args and environment |
+| CPU / memory limits (or requests) | Processors (rounded up) and memory (128 MiB steps, at least 512 MiB) |
+| `restartPolicy` | `whenItEnds`: `restart`, `restart-on-failure` or `stop` |
+| Pod IP | The machine's address on the cluster's Virtax network |
+| Pod phase | The machine's phase; a stopped machine's exit code gives `Succeeded` or `Failed` |
+| Service | Virtax DNS names on every pod VM it selects (`web`, `web.default.svc.cluster.local`) |
+
+Checked live with `test/e2e-pods.sh` (11 of 11): node Ready, pods Running as VMs, nginx answering on its pod IP, a second pod VM reaching the Service by name, scaling, deleting a pod (no stuck `Terminating`, VM removed, pod replaced), deleting the Deployment removing every VM, and `down` leaving nothing.
+
+Not supported yet: pods with more than one container or init containers, env from Secrets/ConfigMaps, volumes, `kubectl logs`/`exec` for pod VMs, Service port remapping (a Service's port must be the container's port), and running vkubelet anywhere but the computer that ran `vkube up`.
+
+---
+
 ## Project Layout
 
 ```text
