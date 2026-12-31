@@ -171,6 +171,7 @@ export async function fork(
     record = { ...record, kubelet: await clusters.launchKubelet(record) };
     await clusters.put(record);
     await clusters.waitForNode(record);
+    await clusters.waitForPodIps(record);
     return { cluster: record, snapshot: snap.name };
   } catch (error) {
     if (record) stopKubelet(record.kubelet, true);

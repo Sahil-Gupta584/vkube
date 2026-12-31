@@ -279,6 +279,34 @@ export class Clusters {
     throw new Error(`vkubelet did not report node "virtax" Ready within ${timeoutMs / 1000} s; see ${cluster.logPath}.`);
   }
 
+  /**
+   * Waits until every pod VM's pod reports that VM's address. After a fork the pods' status
+   * still holds the parent's IPs until the fork's vkubelet has written them.
+   */
+  async waitForPodIps(cluster: ClusterRecord, timeoutMs = 60_000): Promise<void> {
+    const kc = new KubeConfig();
+    kc.loadFromFile(cluster.kubeconfigPath);
+    const core = kc.makeApiClient(CoreV1Api);
+    const deadline = Date.now() + timeoutMs;
+    let stale: string[] = [];
+    while (Date.now() < deadline) {
+      const [pods, machines] = await Promise.all([
+        core.listPodForAllNamespaces({ fieldSelector: "spec.nodeName=virtax" }),
+        this.client.machine.list({ labels: { "vkube.cluster": cluster.name, "vkube.role": "pod" } }),
+      ]);
+      const byUid = new Map(machines.map((m) => [m.labels?.["vkube.pod.uid"], m]));
+      stale = pods.items
+        .filter((p) => {
+          const m = byUid.get(p.metadata?.uid);
+          return m && m.phase === "running" && p.status?.podIP !== ipOf(m);
+        })
+        .map((p) => `${p.metadata?.namespace}/${p.metadata?.name}`);
+      if (stale.length === 0) return;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    throw new Error(`These pods still report an old IP after ${timeoutMs / 1000} s: ${stale.join(", ")}`);
+  }
+
   async untilRunning(machineId: MachineId, timeoutMs = 180_000): Promise<Machine> {
     try {
       return await this.client.machine.until(machineId, "running", { signal: AbortSignal.timeout(timeoutMs) });

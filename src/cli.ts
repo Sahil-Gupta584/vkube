@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Clusters } from "./clusters.js";
+import { Clusters, ipOf } from "./clusters.js";
 import { fork, save, sleep, wake } from "./lifecycle.js";
 import { openVirtax } from "./virtax.js";
 
@@ -138,6 +138,44 @@ program
       const start = Date.now();
       const n = await wake(clusters, name);
       console.log(`${name} is awake: ${n} VMs woken, node "virtax" Ready in ${fmtMs(Date.now() - start)}`);
+    });
+  });
+
+program
+  .command("ls")
+  .alias("list")
+  .description("List clusters: their VMs (control plane and pods), vkubelet, snapshots and parent")
+  .action(async () => {
+    await withClusters(async (clusters) => {
+      const all = await clusters.list();
+      if (all.length === 0) {
+        console.log("No clusters. Make one with: vkube create <name>");
+        return;
+      }
+      for (const c of all) {
+        const machines = await clusters.client.machine.list({ labels: { "vkube.cluster": c.name } });
+        const parent = c.parent ? `  forked from ${c.parent.cluster}@${c.parent.snapshot}` : "";
+        console.log(`${c.name}  [${c.status ?? "running"}]  vkubelet: ${clusters.kubeletState(c)}${parent}`);
+        const rows = machines
+          .map((m) => {
+            const pod = m.labels?.["vkube.pod.name"];
+            const what = m.id === c.controlMachineId ? "control plane" : pod ? `pod ${m.labels?.["vkube.pod.namespace"]}/${pod}` : "vm";
+            return { what, phase: m.phase, ip: ipOf(m) ?? "-", id: m.id };
+          })
+          .sort((a, b) => (a.what === "control plane" ? -1 : b.what === "control plane" ? 1 : a.what.localeCompare(b.what)));
+        for (const r of rows) {
+          console.log(`  ├─ ${r.what.padEnd(40)} ${r.phase.padEnd(11)} ${r.ip.padEnd(13)} ${r.id}`);
+        }
+        if (!machines.some((m) => m.id === c.controlMachineId)) {
+          console.log(`  ├─ control plane ${c.controlMachineId} is missing on Virtax`);
+        }
+        const snaps = c.snapshots ?? [];
+        console.log(
+          snaps.length > 0
+            ? `  └─ snapshots: ${snaps.map((s) => `${s.name} (${s.machines.length} VMs, ${fmtMs(s.captureMs)})`).join(", ")}`
+            : `  └─ snapshots: none`,
+        );
+      }
     });
   });
 
