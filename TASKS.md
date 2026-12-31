@@ -19,7 +19,7 @@ Status: `[ ]` todo · `[x]` done · `[!]` stuck, needs a discussion (see its not
 9. [x] **PVC → Virtax disk**, attached to the pod VM at its `mountPath`. *Live: 13/13 (default StorageClass `virtax`, PVC Bound with its own Virtax disk, data written to it survives deleting the pod (the disk moves to the new VM), a fork has the data on its own disk and writes there don't reach the parent, a new pod in the fork gets the fork's disk, deleting the PVC removes the PV and the disk, nothing left after destroy). Found and fixed: a snapshot's frozen disks don't keep labels, so save now records each data disk's labels for fork.*
 
 ## Nice to have
-10. [ ] **`kubectl exec`** through the same relay.
+10. [x] **`kubectl exec`** through the same relay. *Live: 9/9 (output, runs inside the pod's own VM, exit code passed through, stdin with `-i`, stderr kept apart, a terminal with `-it`, a missing pod fails cleanly, exec in a fork, nothing left).*
 11. [ ] **Auto-sleep an idle pod VM**, woken on request.
 12. [ ] **kubectl from a laptop** (a Virtax public port to the API server).
 
