@@ -98,7 +98,8 @@ main()
 
 /** Shell that (re)starts the relay in the control VM. */
 export const START_RELAY = [
-  `pkill -f '[v]kube-relay.py' 2>/dev/null || true`,
+  // Anchored: the shell running this script has "vkube-relay.py" in its own command line.
+  `pkill -f '^python3 ${RELAY_PATH}' 2>/dev/null || true`,
   `sleep 0.5`,
   `command -v python3 >/dev/null || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-minimal >/dev/null; }`,
   `setsid python3 ${RELAY_PATH} >/var/log/vkube-relay.log 2>&1 </dev/null &`,
