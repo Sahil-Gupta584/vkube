@@ -39,6 +39,7 @@
   "dependencies": {
     "@kubernetes/client-node": "^1.4.0",
     "commander": "^13.1.0",
+    "spdy-transport": "3.0.0",
     "virtax": "^0.1.19"
   },
   "devDependencies": {

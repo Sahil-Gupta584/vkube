@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { CoreV1Api } from "@kubernetes/client-node";
 import { id, type Client, type MachineId } from "virtax";
 import { execShell } from "../k3s.js";
+import { handleExec } from "./exec.js";
 import { RELAY_PATH, RELAY_PY, RELAY_TUNNEL_PORT, START_RELAY, makeServingCert } from "./relay.js";
 
 const POOL_SIZE = 4;
@@ -40,6 +41,13 @@ export class KubeletApi {
     );
     await new Promise<void>((ok) => this.server!.listen(0, "127.0.0.1", ok));
     this.port = (this.server.address() as AddressInfo).port;
+    // kubectl exec: the API server upgrades /exec requests to SPDY.
+    this.server.on("upgrade", (req, socket, head) => {
+      void handleExec(this.client, req, socket, head, (ns, pod) => this.machineOf(ns, pod), this.opts.log).catch((error) => {
+        this.opts.log(`exec: ${error instanceof Error ? error.message : String(error)}`);
+        socket.destroy();
+      });
+    });
 
     await this.client.machine.fs.write(this.opts.controlMachineId, RELAY_PATH, RELAY_PY, { mode: 0o755 });
     const r = await execShell(this.client, this.opts.controlMachineId, START_RELAY);
@@ -114,6 +122,15 @@ export class KubeletApi {
     } finally {
       local.end();
     }
+  }
+
+  /** The VM of a pod, found by the pod's uid. */
+  private async machineOf(namespace: string, podName: string): Promise<MachineId | undefined> {
+    const pod = await this.opts.core.readNamespacedPod({ name: podName, namespace });
+    const machines = await this.client.machine.list({
+      labels: { "vkube.cluster": this.opts.clusterName, "vkube.pod.uid": pod.metadata?.uid ?? "-" },
+    });
+    return machines[0]?.id;
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
