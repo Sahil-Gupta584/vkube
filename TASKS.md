@@ -20,7 +20,7 @@ Status: `[ ]` todo · `[x]` done · `[!]` stuck, needs a discussion (see its not
 
 ## Nice to have
 10. [x] **`kubectl exec`** through the same relay. *Live: 9/9 (output, runs inside the pod's own VM, exit code passed through, stdin with `-i`, stderr kept apart, a terminal with `-it`, a missing pod fails cleanly, exec in a fork, nothing left).*
-11. [ ] **Auto-sleep an idle pod VM**, woken on request.
+11. [!] **Auto-sleep an idle pod VM**, woken on request. *Stuck, needs a discussion: waking on request needs a Virtax host made with `--wakes`, and on this single-node install the ingress serves hosts through packet programs on the network card. Requests from dull-seal itself never reach it (nothing listens on 80/443; curl to the host fails), and a host also needs a DNS name. Testing it needs a domain pointed at the server and a client outside it. Probed with a plain nginx VM: host created with `Wakes: yes`, but no request got through, running or hibernated.*
 12. [ ] **kubectl from a laptop** (a Virtax public port to the API server).
 
 ## Stays a limitation

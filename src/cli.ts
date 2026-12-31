@@ -180,6 +180,24 @@ program
   });
 
 program
+  .command("expose")
+  .argument("<name>", "Cluster name")
+  .option("--via <host:port>", "The address other computers reach the public port at, if not its own")
+  .description("Let kubectl on other computers reach the cluster: a Virtax public port to its API server")
+  .action(async (name: string, cmdOpts: { via?: string }) => {
+    await withClusters(async (clusters) => {
+      const { cluster, kubeconfig, endpoint } = await clusters.expose(name, cmdOpts.via);
+      const p = cluster.publicApi!;
+      console.log(`API server of ${name} on Virtax public port ${p.address}:${p.port}`);
+      console.log(`Kubeconfig for other computers: ${kubeconfig} (server https://${endpoint})`);
+      if (!cmdOpts.via) {
+        console.log(`If that address isn't reachable from where kubectl runs, put a forward in front of it and run:`);
+        console.log(`  vkube expose ${name} --via <public-host>:<port>`);
+      }
+    });
+  });
+
+program
   .command("kubeconfig")
   .argument("<name>", "Cluster name")
   .description("Print the path of a cluster's kubeconfig (use: export KUBECONFIG=$(vkube kubeconfig NAME))")

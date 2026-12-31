@@ -46,6 +46,8 @@ export interface ClusterRecord {
   readonly snapshots?: readonly SnapshotRecord[];
   /** Set on a fork: the cluster and snapshot it was made from. */
   readonly parent?: { readonly cluster: string; readonly snapshot: string };
+  /** A Virtax public port to the API server (`vkube expose`), and the address clients use for it. */
+  readonly publicApi?: { readonly portId: string; readonly address: string; readonly port: number; readonly via?: string };
   readonly createdAt: string;
 }
 
@@ -207,10 +209,47 @@ export class Clusters {
     }
   }
 
+  /**
+   * Makes the API server reachable from other computers: a Virtax public port to the control
+   * VM's 6443, and a kubeconfig for it. `via` is the address clients reach that port at, when
+   * it isn't the port's own (e.g. a forward in front of the server). The kubeconfig keeps
+   * checking the API server's certificate, under the control VM's address it was made for.
+   */
+  async expose(name: string, via?: string): Promise<{ cluster: ClusterRecord; kubeconfig: string; endpoint: string }> {
+    const cluster = await this.require(name);
+    let publicApi = cluster.publicApi;
+    if (!publicApi) {
+      const range = (await this.client.range.list()).find((r) => r.use === "ports");
+      if (!range) throw new Error("This Virtax cluster has no range for public ports.");
+      const port = await this.client.port.allocate({
+        range: range.name,
+        protocol: "tcp",
+        to: { machine: id.machine(cluster.controlMachineId), net: "eth0", port: 6443 },
+        name: `${name}-api`,
+        labels: { "vkube.cluster": name },
+      });
+      publicApi = { portId: port.id, address: port.address, port: port.port };
+    }
+    if (via !== undefined) publicApi = { ...publicApi, via };
+    const updated = { ...cluster, publicApi };
+    await this.put(updated);
+    const endpoint = publicApi.via ?? `${publicApi.address}:${publicApi.port}`;
+    const kc = await fetchKubeconfig(this.client, id.machine(cluster.controlMachineId), cluster.controlIp);
+    const publicKc = kc
+      .replace(`https://${cluster.controlIp}:6443`, `https://${endpoint}`)
+      .replace(/^(\s*)server: (.*)$/m, `$1server: $2\n$1tls-server-name: ${cluster.controlIp}`);
+    const path = resolve(this.stateDir, "kubeconfigs", `${name}-public.yaml`);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, publicKc, { mode: 0o600 });
+    return { cluster: updated, kubeconfig: path, endpoint };
+  }
+
   /** Stops vkubelet and removes every VM of the cluster (control plane and pods), its snapshots and network. */
   async destroy(name: string): Promise<number> {
     const cluster = await this.require(name);
     stopKubelet(cluster.kubelet, true);
+    if (cluster.publicApi) await this.client.port.release(cluster.publicApi.portId as never).catch(() => undefined);
+    await rm(resolve(this.stateDir, "kubeconfigs", `${name}-public.yaml`), { force: true });
     const machines = await this.client.machine.list({ labels: { "vkube.cluster": name } });
     await Promise.all(machines.map((m) => this.removeMachine(m.id)));
     for (const s of cluster.snapshots ?? []) {
