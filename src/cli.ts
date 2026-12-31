@@ -48,8 +48,12 @@ async function withPodClusters<T>(
     ...(opts.key ? { apiKey: opts.key } : {}),
   });
   const stateFile = resolve(opts.state ?? DEFAULT_STATE_FILE);
+  const apiKey = opts.key ?? process.env["VIRTAX_API_KEY"];
   try {
-    return await fn(new PodClusters(conn.client, stateFile), stateFile);
+    return await fn(
+      new PodClusters(conn.client, stateFile, { endpoint: conn.endpoint, ...(apiKey ? { apiKey } : {}) }),
+      stateFile,
+    );
   } finally {
     await conn.close();
   }
@@ -308,12 +312,16 @@ program
   .description("Pods as VMs: make a control-plane VM and run every pod as its own Virtax VM (use kubectl)")
   .action(async (name: string) => {
     const opts = program.opts<GlobalOpts>();
-    await withPodClusters(opts, async (pods, stateFile) => {
+    await withPodClusters(opts, async (pods) => {
       const start = Date.now();
-      const c = await pods.up({ name, cliPath: resolve(process.argv[1]!), stateFile });
+      const c = await pods.up({ name, cliPath: resolve(process.argv[1]!) });
       console.log(`Cluster ${c.name} is up in ${fmtMs(Date.now() - start)}: control plane ${c.controlIp}, node "virtax" Ready`);
       console.log(`Kubeconfig: ${c.kubeconfigPath}`);
-      console.log(`vkubelet:   pid ${c.pid}, log ${c.logPath}`);
+      console.log(
+        c.kubelet?.kind === "systemd"
+          ? `vkubelet:   systemd service ${c.kubelet.service}, log ${c.logPath}`
+          : `vkubelet:   pid ${c.kubelet?.pid} (no systemd: not restarted if it dies), log ${c.logPath}`,
+      );
       console.log(`\nEvery pod scheduled on it becomes a Virtax VM, e.g.:`);
       console.log(`  KUBECONFIG=${c.kubeconfigPath} kubectl create deployment web --image=nginx --replicas=2`);
     });
