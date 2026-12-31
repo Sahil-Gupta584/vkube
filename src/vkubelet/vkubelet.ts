@@ -8,7 +8,8 @@ import {
   type V1Pod,
   type V1Service,
 } from "@kubernetes/client-node";
-import { failed, id, type Client, type Machine, type NetworkId } from "virtax";
+import { failed, id, type Client, type Machine, type MachineId, type NetworkId } from "virtax";
+import { KubeletApi } from "./kubeletApi.js";
 import { POD_ROLE, planMachine, podStatusFor, statusKey } from "./translate.js";
 
 export interface VKubeletOptions {
@@ -20,6 +21,8 @@ export interface VKubeletOptions {
   readonly nodeName?: string;
   /** Address reported as the node's and the pods' host IP. */
   readonly hostIp: string;
+  /** The control-plane VM, where the kubelet-port relay runs (for `kubectl logs`). */
+  readonly controlMachineId?: MachineId;
   /** What the node offers the scheduler. */
   readonly capacity?: { cpu: string; memory: string; pods: string };
   readonly log?: (line: string) => void;
@@ -91,10 +94,26 @@ export class VKubelet {
     this.every(NODE_STATUS_EVERY_MS, () => this.writeNodeStatus());
     this.every(RECONCILE_EVERY_MS, () => this.reconcile());
     this.log(`node ${this.nodeName} registered; pods scheduled on it run as Virtax machines`);
+    if (this.opts.controlMachineId) {
+      this.api = new KubeletApi(this.client, {
+        clusterName: this.opts.clusterName,
+        controlMachineId: this.opts.controlMachineId,
+        controlIp: this.opts.hostIp,
+        core: this.core,
+        log: this.log,
+      });
+      // Pods run without it; only `kubectl logs` needs it, so a failure here isn't fatal.
+      await this.api.start().catch((error) =>
+        this.log(`kubelet API not available (kubectl logs won't work): ${error instanceof Error ? error.message : String(error)}`),
+      );
+    }
   }
+
+  private api: KubeletApi | undefined;
 
   stop(): void {
     this.stopped = true;
+    this.api?.stop();
     for (const t of this.timers) clearInterval(t);
   }
 

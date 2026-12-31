@@ -227,7 +227,10 @@ export class Clusters {
     const kubelet = new VKubelet(this.client, kc, {
       clusterName: name,
       networkId: id.network(cluster.networkId),
-      hostIp: hostAddress(),
+      // The node's address is the control VM's: the API server reaches the kubelet port there,
+      // through the relay (a VM can't open connections to this host).
+      hostIp: cluster.controlIp,
+      controlMachineId: id.machine(cluster.controlMachineId),
     });
     await kubelet.start();
     await new Promise<void>((done) => {
