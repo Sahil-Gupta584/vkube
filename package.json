@@ -42,6 +42,7 @@
     "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "dependencies": {
+    "@kubernetes/client-node": "1.4.0",
     "commander": "^13.1.0",
     "virtax": "^0.1.19"
   },

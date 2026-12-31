@@ -53,17 +53,35 @@ const MOUNT_CGROUP = [
   `mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true`,
 ].join("\n");
 
-function serverCommand(p: { token: string; nodeName: string; nodeIp: string; clusterName: string }): string {
+function serverCommand(p: {
+  token: string;
+  nodeName: string;
+  nodeIp: string;
+  clusterName: string;
+  controlPlaneOnly?: boolean;
+}): string {
+  // Control plane only (pods-as-VMs mode): no kubelet, no CNI, no in-cluster add-ons; vkubelet
+  // is the only node. The egress selector would tunnel to kubelets k3s doesn't run.
+  const only = p.controlPlaneOnly
+    ? [
+        `  --disable-agent \\`,
+        `  --disable=traefik,servicelb,metrics-server,coredns,local-storage \\`,
+        `  --egress-selector-mode=disabled \\`,
+        `  --disable-network-policy \\`,
+      ]
+    : [
+        `  --snapshotter=native \\`,
+        `  --disable=traefik,servicelb,metrics-server \\`,
+        `  --flannel-backend=host-gw \\`,
+        `  --node-name=${sq(p.nodeName)} \\`,
+        `  --node-ip=${sq(p.nodeIp)} \\`,
+      ];
   return [
     // A login shell sets XDG_RUNTIME_DIR=/run/user/0, which does not exist here; runc then fails every `kubectl exec`.
     `unset XDG_RUNTIME_DIR`,
     `export K3S_TOKEN=${sq(p.token)}`,
     `setsid /usr/local/bin/k3s server \\`,
-    `  --snapshotter=native \\`,
-    `  --disable=traefik,servicelb,metrics-server \\`,
-    `  --flannel-backend=host-gw \\`,
-    `  --node-name=${sq(p.nodeName)} \\`,
-    `  --node-ip=${sq(p.nodeIp)} \\`,
+    ...only,
     `  --advertise-address=${sq(p.nodeIp)} \\`,
     `  --tls-san=${sq(p.nodeIp)} \\`,
     `  --tls-san='127.0.0.1' \\`,
@@ -119,8 +137,10 @@ export async function bootstrapK3sNode(params: {
   k3sVersion: string;
   serverIp?: string;
   nodeIp: string;
+  /** Start only the control plane (no kubelet), for the pods-as-VMs mode. */
+  controlPlaneOnly?: boolean;
 }): Promise<void> {
-  const { client, machine, role, clusterName, nodeName, token, k3sVersion, serverIp, nodeIp } = params;
+  const { client, machine, role, clusterName, nodeName, token, k3sVersion, serverIp, nodeIp, controlPlaneOnly } = params;
   if (role === "worker" && !serverIp) {
     throw new Error(`Worker ${nodeName} needs the server's IP to join.`);
   }
@@ -140,7 +160,7 @@ export async function bootstrapK3sNode(params: {
 
   const script =
     role === "server"
-      ? [install, serverCommand({ token, nodeName, nodeIp, clusterName }), WAIT_SERVER_API].join("\n")
+      ? [install, serverCommand({ token, nodeName, nodeIp, clusterName, ...(controlPlaneOnly ? { controlPlaneOnly } : {}) }), WAIT_SERVER_API].join("\n")
       : [install, agentCommand({ token, nodeName, nodeIp, serverIp: serverIp! }), WAIT_AGENT].join("\n");
 
   const res = await execShell(client, machine.id, script);

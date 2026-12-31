@@ -7,6 +7,7 @@ import { VKubeEngine } from "./cluster.js";
 import { startServer } from "./server.js";
 import { DEFAULT_STATE_FILE, StateStore } from "./store.js";
 import { openVirtax } from "./virtax.js";
+import { PodClusters } from "./vkubelet/up.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = resolve(__dirname, "..", "web");
@@ -37,6 +38,22 @@ async function withEngine<T>(
 
 const fmtMs = (ms?: number) =>
   ms === undefined ? "—" : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
+
+async function withPodClusters<T>(
+  opts: GlobalOpts,
+  fn: (pods: PodClusters, stateFile: string) => Promise<T>,
+): Promise<T> {
+  const conn = await openVirtax({
+    ...(opts.api ? { endpoint: opts.api } : {}),
+    ...(opts.key ? { apiKey: opts.key } : {}),
+  });
+  const stateFile = resolve(opts.state ?? DEFAULT_STATE_FILE);
+  try {
+    return await fn(new PodClusters(conn.client, stateFile), stateFile);
+  } finally {
+    await conn.close();
+  }
+}
 
 const program = new Command()
   .name("vkube")
@@ -283,6 +300,44 @@ program
         await close();
       }
     });
+  });
+
+program
+  .command("up")
+  .argument("<name>", "Cluster name")
+  .description("Pods as VMs: make a control-plane VM and run every pod as its own Virtax VM (use kubectl)")
+  .action(async (name: string) => {
+    const opts = program.opts<GlobalOpts>();
+    await withPodClusters(opts, async (pods, stateFile) => {
+      const start = Date.now();
+      const c = await pods.up({ name, cliPath: resolve(process.argv[1]!), stateFile });
+      console.log(`Cluster ${c.name} is up in ${fmtMs(Date.now() - start)}: control plane ${c.controlIp}, node "virtax" Ready`);
+      console.log(`Kubeconfig: ${c.kubeconfigPath}`);
+      console.log(`vkubelet:   pid ${c.pid}, log ${c.logPath}`);
+      console.log(`\nEvery pod scheduled on it becomes a Virtax VM, e.g.:`);
+      console.log(`  KUBECONFIG=${c.kubeconfigPath} kubectl create deployment web --image=nginx --replicas=2`);
+    });
+  });
+
+program
+  .command("down")
+  .argument("<name>", "Cluster name")
+  .description("Stop vkubelet and remove the cluster's control-plane VM, pod VMs and network")
+  .action(async (name: string) => {
+    const opts = program.opts<GlobalOpts>();
+    await withPodClusters(opts, async (pods) => {
+      const removed = await pods.down(name);
+      console.log(`Removed ${name}: ${removed} VMs and its network`);
+    });
+  });
+
+program
+  .command("kubelet")
+  .argument("<name>", "Cluster name")
+  .description("Run vkubelet for a cluster in the foreground (vkube up starts it in the background)")
+  .action(async (name: string) => {
+    const opts = program.opts<GlobalOpts>();
+    await withPodClusters(opts, (pods) => pods.runKubelet(name));
   });
 
 program
