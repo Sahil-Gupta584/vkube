@@ -103,6 +103,7 @@ check "copy's pod reports its own VM's IP" '[ -n "$(ip_of copy)" ] && [ "$(ip_of
 check "copy has the memory of s1: count 5" 'wait_count copy 5'
 bump copy; bump copy
 check "copy goes to 7, demo stays 6" 'wait_count copy 7 && [ "$(count demo)" = 6 ]'
+CIP=$(ip_of copy)   # the pod that counted to 7 (scaling adds one that starts at 0)
 k copy scale deployment counter --replicas=2 >/dev/null
 check "copy scales on its own (2 counters), demo keeps 1" 'wait_running copy counter 2 && [ "$(running demo counter)" = 1 ]'
 
@@ -110,7 +111,7 @@ step "vkube sleep copy / vkube wake copy"
 $V sleep copy; took
 check "every copy VM hibernated" '[ "$(vms copy running)" = 0 ] && [ "$(vms copy hibernated)" = 3 ]'
 $V wake copy; took
-check "copy's memory survived: count still 7" 'wait_count copy 7'
+check "copy's memory survived: count still 7" 'for _ in $(seq 1 20); do [ "$(curl -s -m 5 "http://$CIP:8080/")" = 7 ] && break; sleep 3; done; [ "$(curl -s -m 5 "http://$CIP:8080/")" = 7 ]'
 
 step "vkube ls"
 $V ls | tee "$W/ls.txt"
