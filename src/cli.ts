@@ -128,6 +128,7 @@ program
       try {
         const c = await engine.rollbackCluster({ cluster, toSnapshot: cmdOpts.to });
         console.log(`Rolled back ${cluster} to ${cmdOpts.to} in ${fmtMs(c.lastActionMs)} (status: ${c.status})`);
+        if (c.kubeconfigPath) console.log(`Kubeconfig: ${c.kubeconfigPath}`);
       } finally {
         await close();
       }
@@ -249,8 +250,12 @@ program
         for (const c of state.clusters) {
           printClusterDetails(c, state.snapshots);
         }
-        const savedGiB = (state.ram.savedBytes / 1024 ** 3).toFixed(2);
-        console.log(`\nRAM source: ${state.ram.source} · Saved: ${savedGiB} GiB (${Math.round(state.ram.savingsRatio * 100)}%)`);
+        // Only real per-process kernel counters say anything about shared RAM; the API fallback
+        // has no sharing data, so its "0% saved" line would only mislead.
+        if (state.ram.source === "proc-smaps") {
+          const savedGiB = (state.ram.savedBytes / 1024 ** 3).toFixed(2);
+          console.log(`\nRAM (kernel smaps) · Saved: ${savedGiB} GiB (${Math.round(state.ram.savingsRatio * 100)}%) by copy-on-write sharing`);
+        }
       } finally {
         await close();
       }

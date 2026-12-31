@@ -2,6 +2,7 @@ import {
   GiB,
   failed,
   id,
+  type Arrival,
   type Client,
   type Device,
   type DiskId,
@@ -16,12 +17,14 @@ import {
   DEFAULT_K3S_VERSION,
   bootstrapK3sNode,
   buildLogicalNodes,
-  checkK3sHealth,
   fetchKubeconfig,
   generateK3sToken,
   injectBreakFault,
+  legacyNodeName,
   quiesceBeforeCapture,
   rebindForkedNode,
+  waitForClusterHealthy,
+  type ClusterHealth,
 } from "./k3s.js";
 import { collectDiskSummary, collectRamSummary } from "./metrics.js";
 import type { StateStore } from "./store.js";
@@ -29,9 +32,14 @@ import type {
   ClusterNode,
   ClusterRecord,
   ClusterSnapshot,
+  ClusterStatus,
+  NodePhase,
   SnapshotNodePoint,
   StateSnapshot,
 } from "./types.js";
+
+/** How long a whole-cluster wake waits for each VM before reporting it as failed. */
+const WAKE_TIMEOUT_MS = 120_000;
 
 function ipOf(machine: Machine): string | undefined {
   const net = machine.devices.find((d) => d.kind === "net");
@@ -44,6 +52,11 @@ function assertValidName(name: string, label: string): string {
     throw new Error(`Invalid ${label} "${name}": use lowercase letters, numbers, and hyphens.`);
   }
   return trimmed;
+}
+
+/** The Kubernetes node name of a cluster node (state from vkube 0.1.3 and earlier has none). */
+function nodeNameOf(clusterName: string, node: { logicalName: string; nodeName?: string }): string {
+  return node.nodeName ?? legacyNodeName(clusterName, node.logicalName);
 }
 
 /** Retries transient Virtax conflict errors (e.g. disk still being released after a move/capture). */
@@ -60,6 +73,18 @@ async function withConflictRetry<T>(fn: () => Promise<T>, retries = 4): Promise<
   }
 }
 
+function describeArrival(arrival: Arrival): string | undefined {
+  if ("arrived" in arrival) return undefined;
+  if ("calledOff" in arrival) return `called off: ${arrival.why}`;
+  return "someone asked for something else of the machine meanwhile";
+}
+
+/** Everything an operation made so far, so a failure part-way can remove it again. */
+interface Created {
+  machines: MachineId[];
+  disks: DiskId[];
+}
+
 export class VKubeEngine {
   constructor(
     private readonly client: Client,
@@ -71,9 +96,43 @@ export class VKubeEngine {
     await this.store.load();
   }
 
-  async getState(): Promise<StateSnapshot> {
+  /**
+   * Compares each cluster in state with its machines on Virtax: records each node's real phase
+   * and IP, marks machines that no longer exist as `missing`, and derives the cluster's status.
+   */
+  async refreshClusters(): Promise<readonly ClusterRecord[]> {
     await this.store.load();
-    const clusters = this.store.getClusters();
+    for (const cluster of this.store.getClusters()) {
+      const nodes = await Promise.all(
+        cluster.nodes.map(async (node): Promise<ClusterNode> => {
+          try {
+            const m = await this.client.machine.get(id.machine(node.machineId));
+            const ip = ipOf(m) ?? node.ip;
+            return {
+              ...node,
+              phase: m.phase,
+              ...(ip ? { ip } : {}),
+              ...(m.on ? { worker: m.on } : {}),
+            };
+          } catch (error) {
+            if (failed(error, "missing")) return { ...node, phase: "missing", k3sReady: false };
+            throw error;
+          }
+        }),
+      );
+      const status = deriveStatus(cluster.status, nodes.map((n) => n.phase));
+      const changed =
+        status !== cluster.status ||
+        nodes.some((n, i) => n.phase !== cluster.nodes[i]!.phase || n.ip !== cluster.nodes[i]!.ip);
+      if (changed) {
+        await this.store.upsertCluster({ ...cluster, status, nodes });
+      }
+    }
+    return this.store.getClusters();
+  }
+
+  async getState(): Promise<StateSnapshot> {
+    const clusters = await this.refreshClusters();
     const [ram, disk] = await Promise.all([
       collectRamSummary(clusters),
       collectDiskSummary(this.client),
@@ -90,6 +149,8 @@ export class VKubeEngine {
 
   /**
    * Creates a fresh multi-VM k3s cluster inside an isolated Virtax private network.
+   * Nodes are registered under their logical names (`cp-1`, `w-1`, ...), which every
+   * fork and rollback of the cluster keeps.
    */
   async createCluster(options: {
     name: string;
@@ -117,104 +178,121 @@ export class VKubeEngine {
       name: networkName,
       labels: { "vkube.cluster": name },
     });
+    const created: Created = { machines: [], disks: [] };
 
-    const bootTemplate = await this.client.image.oci(image);
-    const logicalPlan = buildLogicalNodes(nodeCount);
-    const createdNodes: ClusterNode[] = [];
-    let serverIp: string | undefined;
-    let serverMachineId: MachineId | undefined;
+    try {
+      const bootTemplate = await this.client.image.oci(image);
+      const logicalPlan = buildLogicalNodes(nodeCount);
+      const createdNodes: ClusterNode[] = [];
+      let serverIp: string | undefined;
+      let serverMachineId: MachineId | undefined;
 
-    for (const plan of logicalPlan) {
-      const bootCopy = await this.client.disk.copy(
-        bootTemplate.disk,
-        { name: `${name}-${plan.logicalName}-boot`, labels: { "vkube.cluster": name } },
-        { wait: true },
-      );
+      for (const plan of logicalPlan) {
+        const bootCopy = await this.client.disk.copy(
+          bootTemplate.disk,
+          { name: `${name}-${plan.logicalName}-boot`, labels: { "vkube.cluster": name } },
+          { wait: true },
+        );
+        created.disks.push(bootCopy.id);
 
-      const machine = await this.client.machine.create({
-        name: `${name}-${plan.logicalName}`,
-        cpus,
-        memory: memoryBytes,
-        from: { ...bootTemplate, disk: bootCopy.id },
-        args: ["sleep", "infinity"],
-        labels: { "vkube.cluster": name, "vkube.role": plan.role },
-        devices: [
-          this.client.machine.device.net({
-            name: "eth0",
-            network: network.id,
-            names: [`${plan.logicalName}.${name}.local`],
-          }),
-        ],
-      });
+        const machine = await this.client.machine.create({
+          name: `${name}-${plan.logicalName}`,
+          cpus,
+          memory: memoryBytes,
+          from: { ...bootTemplate, disk: bootCopy.id },
+          args: ["sleep", "infinity"],
+          labels: { "vkube.cluster": name, "vkube.role": plan.role },
+          devices: [
+            this.client.machine.device.net({
+              name: "eth0",
+              network: network.id,
+              names: [`${plan.logicalName}.${name}.local`],
+            }),
+          ],
+        });
+        created.machines.push(machine.id);
 
-      const running = await this.client.machine.until(machine.id, "running");
-      const nodeIp = ipOf(running) ?? "10.64.0.2";
+        const running = await this.client.machine.until(machine.id, "running");
+        const nodeIp = ipOf(running);
+        if (!nodeIp) throw new Error(`Machine ${running.id} has no address on ${network.id}.`);
 
-      if (plan.role === "server") {
-        serverIp = nodeIp;
-        serverMachineId = running.id;
-      }
+        if (plan.role === "server") {
+          serverIp = nodeIp;
+          serverMachineId = running.id;
+        }
 
-      if (running.kind === "oci") {
+        if (running.kind !== "oci") {
+          throw new Error(`Machine ${running.id} is ${running.kind}; vkube needs oci machines.`);
+        }
         await bootstrapK3sNode({
           client: this.client,
           machine: running as OciMachine,
           role: plan.role,
           clusterName: name,
+          nodeName: plan.logicalName,
           token,
           k3sVersion,
           ...(serverIp && plan.role === "worker" ? { serverIp } : {}),
           nodeIp,
         });
+
+        createdNodes.push({
+          logicalName: plan.logicalName,
+          nodeName: plan.logicalName,
+          role: plan.role,
+          machineId: running.id,
+          machineName: running.name ?? `${name}-${plan.logicalName}`,
+          ip: nodeIp,
+          worker: running.on,
+          phase: running.phase,
+          cpus: running.cpus,
+          memoryBytes: running.memory,
+          k3sReady: false,
+        });
       }
 
-      createdNodes.push({
-        logicalName: plan.logicalName,
-        role: plan.role,
-        machineId: running.id,
-        machineName: running.name ?? `${name}-${plan.logicalName}`,
-        ip: nodeIp,
-        worker: running.on,
-        phase: running.phase,
-        cpus: running.cpus,
-        memoryBytes: running.memory,
-        k3sReady: true,
+      const health = await waitForClusterHealthy(
+        this.client,
+        serverMachineId!,
+        createdNodes.map((n) => n.nodeName!),
+      );
+      if (!health.ok) {
+        throw new Error(`k3s did not become healthy: ${health.detail}`);
+      }
+      const kc = await fetchKubeconfig(this.client, serverMachineId!, serverIp!);
+      const kubeconfigPath = await this.store.writeKubeconfig(name, kc);
+
+      const durationMs = Date.now() - start;
+      const now = new Date().toISOString();
+      const record: ClusterRecord = {
+        name,
+        networkId: network.id,
+        networkName,
+        image,
+        status: "running",
+        createdAt: now,
+        updatedAt: now,
+        k3sVersion,
+        k3sToken: token,
+        kubeconfigPath,
+        lastAction: "create",
+        lastActionMs: durationMs,
+        nodes: createdNodes.map((n) => ({ ...n, k3sReady: true })),
+      };
+
+      await this.store.upsertCluster(record);
+      await this.store.recordEvent({
+        kind: "create",
+        clusterName: name,
+        message: `Created ${createdNodes.length}-node k3s cluster on isolated network ${network.id} (${health.detail})`,
+        durationMs,
+        ok: true,
       });
+      return record;
+    } catch (error) {
+      await this.removeCreated(created, network.id);
+      throw error;
     }
-
-    let kubeconfigPath: string | undefined;
-    if (serverMachineId && serverIp) {
-      const kc = await fetchKubeconfig(this.client, serverMachineId, serverIp);
-      kubeconfigPath = await this.store.writeKubeconfig(name, kc);
-    }
-
-    const durationMs = Date.now() - start;
-    const now = new Date().toISOString();
-    const record: ClusterRecord = {
-      name,
-      networkId: network.id,
-      networkName,
-      image,
-      status: "running",
-      createdAt: now,
-      updatedAt: now,
-      k3sVersion,
-      k3sToken: token,
-      ...(kubeconfigPath ? { kubeconfigPath } : {}),
-      lastAction: "create",
-      lastActionMs: durationMs,
-      nodes: createdNodes,
-    };
-
-    await this.store.upsertCluster(record);
-    await this.store.recordEvent({
-      kind: "create",
-      clusterName: name,
-      message: `Created ${createdNodes.length}-node k3s cluster on isolated network ${network.id}`,
-      durationMs,
-      ok: true,
-    });
-    return record;
   }
 
   /**
@@ -236,7 +314,7 @@ export class VKubeEngine {
       throw new Error(`Snapshot "${snapName}" already exists on cluster "${cluster.name}".`);
     }
 
-    // 1. Quiesce workers first, then control plane (etcd snapshot + fs sync).
+    // 1. Flush every node's page cache, workers first, then the control plane.
     const ordered = [...cluster.nodes].sort((a, b) =>
       a.role === b.role ? 0 : a.role === "worker" ? -1 : 1,
     );
@@ -245,37 +323,47 @@ export class VKubeEngine {
     }
 
     // 2. Capture all node points in parallel with transient conflict retry.
-    const captured = await Promise.all(
-      cluster.nodes.map(async (node): Promise<SnapshotNodePoint> => {
-        const machineId = id.machine(node.machineId);
-        const point = await withConflictRetry(() =>
-          this.client.machine.capture(
-            machineId,
-            {
-              name: `${cluster.name}-${snapName}-${node.logicalName}`,
-              labels: {
-                "vkube.cluster": cluster.name,
-                "vkube.snapshot": snapName,
-                "vkube.role": node.role,
+    const points: PointId[] = [];
+    let captured: SnapshotNodePoint[];
+    try {
+      captured = await Promise.all(
+        cluster.nodes.map(async (node): Promise<SnapshotNodePoint> => {
+          const machineId = id.machine(node.machineId);
+          const point = await withConflictRetry(() =>
+            this.client.machine.capture(
+              machineId,
+              {
+                name: `${cluster.name}-${snapName}-${node.logicalName}`,
+                labels: {
+                  "vkube.cluster": cluster.name,
+                  "vkube.snapshot": snapName,
+                  "vkube.role": node.role,
+                },
               },
-            },
-            { wait: true },
-          ),
-        );
-        if (options.pin) {
-          await this.client.point.pin(point.id).catch(() => undefined);
-        }
-        return {
-          logicalName: node.logicalName,
-          role: node.role,
-          pointId: point.id,
-          sourceMachineId: node.machineId,
-          cpus: node.cpus,
-          memoryBytes: node.memoryBytes,
-          diskIds: { ...point.disks },
-        };
-      }),
-    );
+              { wait: true },
+            ),
+          );
+          points.push(point.id);
+          if (options.pin) {
+            await this.client.point.pin(point.id).catch(() => undefined);
+          }
+          return {
+            logicalName: node.logicalName,
+            nodeName: nodeNameOf(cluster.name, node),
+            role: node.role,
+            pointId: point.id,
+            sourceMachineId: node.machineId,
+            cpus: node.cpus,
+            memoryBytes: node.memoryBytes,
+            diskIds: { ...point.disks },
+          };
+        }),
+      );
+    } catch (error) {
+      // A snapshot with only some of its nodes can't be forked from: drop the points it got.
+      await Promise.all(points.map((p) => this.client.point.remove(p).catch(() => undefined)));
+      throw error;
+    }
 
     const captureMs = Date.now() - start;
     const snapshot: ClusterSnapshot = {
@@ -309,6 +397,7 @@ export class VKubeEngine {
   /**
    * Forks an entire running k3s cluster from a saved multi-VM snapshot onto a brand-new
    * isolated Virtax private network (preventing split-brain with the parent cluster).
+   * The fork keeps the snapshot's node names, so its pods and volumes stay bound.
    */
   async forkCluster(options: {
     source: string;
@@ -331,59 +420,69 @@ export class VKubeEngine {
         "vkube.parent": source.name,
       },
     });
+    const created: Created = { machines: [], disks: [] };
 
-    const forkedNodes = await this.spawnNodesFromSnapshot({
-      clusterName: targetName,
-      token: source.k3sToken,
-      networkId: network.id,
-      snapshot: snap,
-      pruneOldNodes: source.nodes.map((n) => n.machineName),
-    });
+    try {
+      const forkedNodes = await this.spawnNodesFromSnapshot({
+        clusterName: targetName,
+        token: source.k3sToken,
+        networkId: network.id,
+        snapshot: snap,
+        created,
+      });
 
-    const serverNode = forkedNodes.find((n) => n.role === "server") ?? forkedNodes[0]!;
-    const kubeconfig = await fetchKubeconfig(
-      this.client,
-      id.machine(serverNode.machineId),
-      serverNode.ip ?? "10.64.0.2",
-    );
-    const kubeconfigPath = await this.store.writeKubeconfig(targetName, kubeconfig);
-    const ready = await checkK3sHealth(this.client, id.machine(serverNode.machineId));
+      const serverNode = forkedNodes.find((n) => n.role === "server") ?? forkedNodes[0]!;
+      const health = await this.checkHealth(serverNode, forkedNodes);
+      if (!health.ok) {
+        throw new Error(`The fork did not become healthy: ${health.detail}`);
+      }
+      const kubeconfig = await fetchKubeconfig(
+        this.client,
+        id.machine(serverNode.machineId),
+        serverNode.ip!,
+      );
+      const kubeconfigPath = await this.store.writeKubeconfig(targetName, kubeconfig);
 
-    const durationMs = Date.now() - start;
-    const now = new Date().toISOString();
-    const record: ClusterRecord = {
-      name: targetName,
-      networkId: network.id,
-      networkName,
-      image: source.image,
-      status: ready ? "running" : "degraded",
-      createdAt: now,
-      updatedAt: now,
-      parentCluster: source.name,
-      parentSnapshotId: snap.id,
-      parentSnapshotName: snap.name,
-      k3sVersion: source.k3sVersion,
-      k3sToken: source.k3sToken,
-      kubeconfigPath,
-      lastAction: `fork@${snap.name}`,
-      lastActionMs: durationMs,
-      nodes: forkedNodes.map((n) => ({ ...n, k3sReady: ready })),
-    };
+      const durationMs = Date.now() - start;
+      const now = new Date().toISOString();
+      const record: ClusterRecord = {
+        name: targetName,
+        networkId: network.id,
+        networkName,
+        image: source.image,
+        status: "running",
+        createdAt: now,
+        updatedAt: now,
+        parentCluster: source.name,
+        parentSnapshotId: snap.id,
+        parentSnapshotName: snap.name,
+        k3sVersion: source.k3sVersion,
+        k3sToken: source.k3sToken,
+        kubeconfigPath,
+        lastAction: `fork@${snap.name}`,
+        lastActionMs: durationMs,
+        nodes: forkedNodes.map((n) => ({ ...n, k3sReady: true })),
+      };
 
-    await this.store.upsertCluster(record);
-    await this.store.recordEvent({
-      kind: "fork",
-      clusterName: targetName,
-      message: `Forked ${forkedNodes.length} nodes from ${source.name}@${snap.name} onto isolated network ${network.id}`,
-      durationMs,
-      ok: ready,
-    });
-    return record;
+      await this.store.upsertCluster(record);
+      await this.store.recordEvent({
+        kind: "fork",
+        clusterName: targetName,
+        message: `Forked ${forkedNodes.length} nodes from ${source.name}@${snap.name} onto isolated network ${network.id} (${health.detail})`,
+        durationMs,
+        ok: true,
+      });
+      return record;
+    } catch (error) {
+      await this.removeCreated(created, network.id);
+      throw error;
+    }
   }
 
   /**
-   * Rolls a broken/degraded cluster back to a saved snapshot by launching replacement VMs
-   * on the cluster's private network, verifying k3s health, then removing the old VMs & disks.
+   * Rolls a broken/degraded cluster back to a saved snapshot: launches replacement VMs on the
+   * cluster's private network, and only once they are healthy removes the old VMs & disks.
+   * If the replacements don't become healthy, they are removed and the cluster is left as it was.
    */
   async rollbackCluster(options: {
     cluster: string;
@@ -394,43 +493,57 @@ export class VKubeEngine {
     const snap = this.resolveSnapshotForCluster(cluster, options.toSnapshot);
 
     const oldNodes = [...cluster.nodes];
-    const replacements = await this.spawnNodesFromSnapshot({
-      clusterName: `${cluster.name}-rb`,
-      token: cluster.k3sToken,
-      networkId: id.network(cluster.networkId),
-      snapshot: snap,
-      pruneOldNodes: oldNodes.map((n) => n.machineName),
-    });
+    const created: Created = { machines: [], disks: [] };
+    let replacements: ClusterNode[];
+    let health: ClusterHealth;
+    try {
+      replacements = await this.spawnNodesFromSnapshot({
+        clusterName: cluster.name,
+        token: cluster.k3sToken,
+        networkId: id.network(cluster.networkId),
+        snapshot: snap,
+        created,
+      });
+      const serverNode = replacements.find((n) => n.role === "server") ?? replacements[0]!;
+      health = await this.checkHealth(serverNode, replacements);
+      if (!health.ok) {
+        throw new Error(
+          `The rolled-back cluster did not become healthy, so the old VMs were kept: ${health.detail}`,
+        );
+      }
+    } catch (error) {
+      await this.removeCreated(created);
+      throw error;
+    }
 
     const serverNode = replacements.find((n) => n.role === "server") ?? replacements[0]!;
-    const ready = await checkK3sHealth(this.client, id.machine(serverNode.machineId));
     const kubeconfig = await fetchKubeconfig(
       this.client,
       id.machine(serverNode.machineId),
-      serverNode.ip ?? "10.64.0.2",
+      serverNode.ip!,
     );
     const kubeconfigPath = await this.store.writeKubeconfig(cluster.name, kubeconfig);
 
-    // Tear down broken nodes after replacements are healthy.
+    // Tear down the old nodes only now that the replacements are healthy.
     await this.removeMachinesAndDisks(oldNodes);
 
     const durationMs = Date.now() - start;
     const updated: ClusterRecord = {
       ...cluster,
-      status: ready ? "running" : "degraded",
+      status: "running",
       updatedAt: new Date().toISOString(),
       kubeconfigPath,
       lastAction: `rollback@${snap.name}`,
       lastActionMs: durationMs,
-      nodes: replacements.map((n) => ({ ...n, k3sReady: ready })),
+      nodes: replacements.map((n) => ({ ...n, k3sReady: true })),
     };
     await this.store.upsertCluster(updated);
     await this.store.recordEvent({
       kind: "rollback",
       clusterName: cluster.name,
-      message: `Rolled back ${oldNodes.length} nodes to snapshot "${snap.name}"`,
+      message: `Rolled back ${oldNodes.length} nodes to snapshot "${snap.name}" (${health.detail})`,
       durationMs,
-      ok: ready,
+      ok: true,
     });
     return updated;
   }
@@ -441,11 +554,22 @@ export class VKubeEngine {
     const cluster = this.requireCluster(name);
     if (cluster.status === "sleeping") return cluster;
 
-    await Promise.all(
-      cluster.nodes.map((node) =>
-        this.client.machine.hibernate(id.machine(node.machineId), { wait: true }),
-      ),
+    const results = await Promise.all(
+      cluster.nodes.map(async (node) => ({
+        node,
+        arrival: await this.client.machine.hibernate(id.machine(node.machineId), { wait: true }),
+      })),
     );
+    const problems = results
+      .map(({ node, arrival }) => {
+        const why = describeArrival(arrival);
+        return why ? `${node.logicalName}: ${why}` : undefined;
+      })
+      .filter((p): p is string => p !== undefined);
+    if (problems.length > 0) {
+      await this.refreshClusters();
+      throw new Error(`Could not hibernate every node of "${name}": ${problems.join("; ")}`);
+    }
 
     const durationMs = Date.now() - start;
     const updated: ClusterRecord = {
@@ -467,37 +591,66 @@ export class VKubeEngine {
     return updated;
   }
 
-  /** Wakes every hibernated VM in a cluster together and verifies k3s readiness. */
+  /**
+   * Wakes every hibernated VM in a cluster together and verifies k3s health.
+   * Each VM gets `WAKE_TIMEOUT_MS`; one that doesn't wake is reported instead of waited on forever.
+   */
   async wakeCluster(name: string): Promise<ClusterRecord> {
     const start = Date.now();
     const cluster = this.requireCluster(name);
     if (cluster.status === "running") return cluster;
 
+    const problems: string[] = [];
     await Promise.all(
-      cluster.nodes.map((node) =>
-        this.client.machine.wake(id.machine(node.machineId), { wait: true }),
-      ),
+      cluster.nodes.map(async (node) => {
+        try {
+          const arrival = await this.client.machine.wake(id.machine(node.machineId), {
+            wait: true,
+            signal: AbortSignal.timeout(WAKE_TIMEOUT_MS),
+          });
+          const why = describeArrival(arrival);
+          if (why) problems.push(`${node.logicalName}: ${why}`);
+        } catch (error) {
+          const m = await this.client.machine.get(id.machine(node.machineId)).catch(() => undefined);
+          const reason = m?.waiting ?? m?.calledOff?.why ?? (error instanceof Error ? error.message : String(error));
+          problems.push(`${node.logicalName}: did not wake within ${WAKE_TIMEOUT_MS / 1000}s (${reason})`);
+        }
+      }),
     );
+    if (problems.length > 0) {
+      await this.refreshClusters();
+      await this.store.recordEvent({
+        kind: "wake",
+        clusterName: name,
+        message: `Wake failed: ${problems.join("; ")}`,
+        durationMs: Date.now() - start,
+        ok: false,
+      });
+      throw new Error(
+        `Could not wake every node of "${name}": ${problems.join("; ")}. ` +
+          `If a node can't be woken, rebuild the cluster from a snapshot with "vkube rollback ${name} --to <snapshot>".`,
+      );
+    }
 
     const serverNode = cluster.nodes.find((n) => n.role === "server") ?? cluster.nodes[0]!;
-    const ready = await checkK3sHealth(this.client, id.machine(serverNode.machineId));
+    const health = await this.checkHealth(serverNode, cluster.nodes, cluster.name);
 
     const durationMs = Date.now() - start;
     const updated: ClusterRecord = {
       ...cluster,
-      status: ready ? "running" : "degraded",
+      status: health.ok ? "running" : "degraded",
       updatedAt: new Date().toISOString(),
       lastAction: "wake",
       lastActionMs: durationMs,
-      nodes: cluster.nodes.map((n) => ({ ...n, phase: "running", k3sReady: ready })),
+      nodes: cluster.nodes.map((n) => ({ ...n, phase: "running", k3sReady: health.ok })),
     };
     await this.store.upsertCluster(updated);
     await this.store.recordEvent({
       kind: "wake",
       clusterName: name,
-      message: `Woke all ${cluster.nodes.length} nodes from hibernation`,
+      message: `Woke all ${cluster.nodes.length} nodes from hibernation (${health.detail})`,
       durationMs,
-      ok: ready,
+      ok: health.ok,
     });
     return updated;
   }
@@ -551,14 +704,24 @@ export class VKubeEngine {
     });
   }
 
+  /** Runs the health check against a cluster's server, expecting exactly `nodes`. */
+  private checkHealth(
+    serverNode: ClusterNode,
+    nodes: readonly ClusterNode[],
+    clusterName?: string,
+  ): Promise<ClusterHealth> {
+    const names = nodes.map((n) => (clusterName ? nodeNameOf(clusterName, n) : n.nodeName!));
+    return waitForClusterHealthy(this.client, id.machine(serverNode.machineId), names);
+  }
+
   private async spawnNodesFromSnapshot(params: {
     clusterName: string;
     token: string;
     networkId: NetworkId;
     snapshot: ClusterSnapshot;
-    pruneOldNodes?: readonly string[];
+    created: Created;
   }): Promise<ClusterNode[]> {
-    const { clusterName, token, networkId, snapshot, pruneOldNodes } = params;
+    const { clusterName, token, networkId, snapshot, created } = params;
 
     // Create control plane first so we know the new server IP for worker rebinding.
     const ordered = [...snapshot.nodes].sort((a, b) =>
@@ -566,9 +729,10 @@ export class VKubeEngine {
     );
 
     const out: ClusterNode[] = [];
-    let serverIp = "10.64.0.2";
+    let serverIp: string | undefined;
 
     for (const snapNode of ordered) {
+      const nodeName = nodeNameOf(snapshot.clusterName, snapNode);
       const pointId = id.point(snapNode.pointId) as PointId;
       const point = await this.client.point.get(pointId);
       const bootDiskId = point.disks["boot"];
@@ -576,16 +740,18 @@ export class VKubeEngine {
         throw new Error(`Point ${pointId} is missing a boot disk.`);
       }
 
+      const suffix = Date.now().toString(36).slice(-4);
       const bootCopy = await withConflictRetry(() =>
         this.client.disk.copy(
           bootDiskId,
           {
-            name: `${clusterName}-${snapNode.logicalName}-boot`,
+            name: `${clusterName}-${snapNode.logicalName}-boot-${suffix}`,
             labels: { "vkube.cluster": clusterName },
           },
           { wait: true },
         ),
       );
+      created.disks.push(bootCopy.id);
 
       // Copy every non-boot block disk attached to the point so Virtax device matching succeeds.
       const devices: Device[] = [];
@@ -602,8 +768,9 @@ export class VKubeEngine {
           const extraId = point.disks[existing.name];
           if (!extraId) continue;
           const extraCopy = await withConflictRetry(() =>
-            this.client.disk.copy(extraId, {}, { wait: true }),
+            this.client.disk.copy(extraId, { labels: { "vkube.cluster": clusterName } }, { wait: true }),
           );
+          created.disks.push(extraCopy.id);
           devices.push(
             this.client.machine.device.block({
               name: existing.name,
@@ -624,43 +791,38 @@ export class VKubeEngine {
         );
       }
 
-      const resumed =
-        point.kind === "oci"
-          ? await this.client.image.point(point, { disk: bootCopy.id as DiskId })
-          : await this.client.image.point(point, { disk: bootCopy.id as DiskId });
-      const created =
-        resumed.kind === "oci"
-          ? await this.client.machine.create({
-              name: `${clusterName}-${snapNode.logicalName}-${Date.now().toString(36).slice(-4)}`,
-              from: resumed,
-              labels: { "vkube.cluster": clusterName, "vkube.role": snapNode.role },
-              devices,
-            })
-          : await this.client.machine.create({
-              name: `${clusterName}-${snapNode.logicalName}-${Date.now().toString(36).slice(-4)}`,
-              from: resumed,
-              labels: { "vkube.cluster": clusterName, "vkube.role": snapNode.role },
-              devices,
-            });
+      if (point.kind !== "oci") {
+        throw new Error(`Point ${pointId} is ${point.kind}; vkube needs oci machines.`);
+      }
+      const resumed = await this.client.image.point(point, { disk: bootCopy.id as DiskId });
+      const createdMachine = await this.client.machine.create({
+        name: `${clusterName}-${snapNode.logicalName}-${suffix}`,
+        from: resumed,
+        labels: { "vkube.cluster": clusterName, "vkube.role": snapNode.role },
+        devices,
+      });
+      created.machines.push(createdMachine.id);
 
-      const running = await this.client.machine.until(created.id, "running");
-      const nodeIp = ipOf(running) ?? "10.64.0.2";
+      const running = await this.client.machine.until(createdMachine.id, "running");
+      const nodeIp = ipOf(running);
+      if (!nodeIp) throw new Error(`Machine ${running.id} has no address on ${networkId}.`);
       if (snapNode.role === "server") serverIp = nodeIp;
+      if (!serverIp) throw new Error(`Snapshot "${snapshot.name}" has no server node.`);
 
       await rebindForkedNode({
         client: this.client,
         machineId: running.id,
         role: snapNode.role,
-        logicalName: snapNode.logicalName,
         clusterName,
+        nodeName,
         token,
         nodeIp,
         serverIp,
-        ...(pruneOldNodes ? { pruneOldNodes } : {}),
       });
 
       out.push({
         logicalName: snapNode.logicalName,
+        nodeName,
         role: snapNode.role,
         machineId: running.id,
         machineName: running.name ?? `${clusterName}-${snapNode.logicalName}`,
@@ -669,14 +831,25 @@ export class VKubeEngine {
         phase: running.phase,
         cpus: running.cpus,
         memoryBytes: running.memory,
-        k3sReady: true,
+        k3sReady: false,
       });
     }
 
     return out;
   }
 
-  private async removeMachinesAndDisks(nodes: readonly ClusterNode[]): Promise<void> {
+  /** Removes what a failed operation made: its machines with their disks, loose disks, its network. */
+  private async removeCreated(created: Created, networkId?: NetworkId): Promise<void> {
+    await this.removeMachinesAndDisks(created.machines.map((machineId) => ({ machineId })));
+    for (const disk of created.disks) {
+      await withConflictRetry(() => this.client.disk.remove(disk)).catch(() => undefined);
+    }
+    if (networkId) {
+      await withConflictRetry(() => this.client.network.remove(networkId)).catch(() => undefined);
+    }
+  }
+
+  private async removeMachinesAndDisks(nodes: readonly { machineId: string }[]): Promise<void> {
     await Promise.all(
       nodes.map(async (node) => {
         const machineId = id.machine(node.machineId);
@@ -685,7 +858,7 @@ export class VKubeEngine {
           if (current.phase === "running" || current.phase === "paused") {
             await this.client.machine.stop(machineId, { force: true, wait: true });
           }
-          await this.client.machine.remove(machineId, { disks: "all" });
+          await withConflictRetry(() => this.client.machine.remove(machineId, { disks: "all" }));
         } catch (error) {
           if (!failed(error, "missing")) {
             // Best-effort cleanup so partial failures don't leave orphaned state.
@@ -720,4 +893,13 @@ export class VKubeEngine {
     }
     throw new Error(`Cluster "${cluster.name}" has no snapshots yet. Run "vkube save ${cluster.name} <snap>" first.`);
   }
+}
+
+/** A cluster's status from its nodes' real phases (missing or stopped VMs make it degraded). */
+export function deriveStatus(previous: ClusterStatus, phases: readonly NodePhase[]): ClusterStatus {
+  if (phases.some((p) => p === "missing" || p === "stopped")) return "degraded";
+  if (phases.length > 0 && phases.every((p) => p === "hibernated")) return "sleeping";
+  if (phases.some((p) => p === "hibernated")) return "degraded";
+  if (previous === "sleeping") return "running";
+  return previous;
 }

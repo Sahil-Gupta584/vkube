@@ -10,11 +10,18 @@ export type ClusterStatus =
   | "degraded"
   | "error";
 
-export type NodePhase = "stopped" | "running" | "paused" | "hibernated";
+/** A Virtax machine phase, or `missing` when the machine recorded in state no longer exists. */
+export type NodePhase = "stopped" | "running" | "paused" | "hibernated" | "missing";
 
 export interface ClusterNode {
-  /** Logical node name inside the k3s cluster (e.g. "cp-1", "w-1"). */
+  /** Logical node slot in the cluster (e.g. "cp-1", "w-1"). */
   readonly logicalName: string;
+  /**
+   * The Kubernetes node name k3s registers. It stays the same across save, fork and rollback,
+   * so pods and local-path volumes bound to a node keep working in every copy of the cluster.
+   * Absent in state written by vkube 0.1.3 and earlier (see `nodeNameOf`).
+   */
+  readonly nodeName?: string;
   readonly role: NodeRole;
   readonly machineId: string;
   readonly machineName: string;
@@ -29,6 +36,8 @@ export interface ClusterNode {
 
 export interface SnapshotNodePoint {
   readonly logicalName: string;
+  /** Kubernetes node name at capture time. Absent in snapshots taken by vkube 0.1.3 and earlier. */
+  readonly nodeName?: string;
   readonly role: NodeRole;
   readonly pointId: string;
   readonly sourceMachineId: string;

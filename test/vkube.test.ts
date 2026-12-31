@@ -3,7 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { buildLogicalNodes, generateK3sToken } from "../src/k3s.js";
+import { buildLogicalNodes, generateK3sToken, legacyNodeName } from "../src/k3s.js";
+import { deriveStatus } from "../src/cluster.js";
 import { parseSmapsRollup } from "../src/metrics.js";
 import { StateStore } from "../src/store.js";
 
@@ -24,6 +25,20 @@ describe("vkube core logic", () => {
     const b = generateK3sToken();
     assert.match(a, /^vk_[0-9a-f]{32}$/);
     assert.notEqual(a, b);
+  });
+
+  it("names legacy nodes the way vkube 0.1.3 registered them", () => {
+    assert.equal(legacyNodeName("staging", "cp-1"), "staging-cp-1");
+  });
+
+  it("derives cluster status from the real machine phases", () => {
+    assert.equal(deriveStatus("running", ["running", "running"]), "running");
+    assert.equal(deriveStatus("running", ["running", "missing"]), "degraded");
+    assert.equal(deriveStatus("running", ["running", "stopped"]), "degraded");
+    assert.equal(deriveStatus("running", ["hibernated", "hibernated"]), "sleeping");
+    assert.equal(deriveStatus("sleeping", ["hibernated", "running"]), "degraded");
+    assert.equal(deriveStatus("sleeping", ["running", "running"]), "running");
+    assert.equal(deriveStatus("degraded", ["running", "running"]), "degraded");
   });
 
   it("parses Linux /proc/<pid>/smaps_rollup private vs shared bytes", () => {
