@@ -70,11 +70,18 @@ export async function save(clusters: Clusters, name: string, snapName: string): 
             ),
           );
           taken.push(point.id);
+          const blockLabels: Record<string, Record<string, string>> = {};
+          for (const d of m.devices) {
+            if (d.kind !== "block" || d.name === "boot") continue;
+            const disk = await clusters.client.disk.get(d.disk).catch(() => undefined);
+            if (disk?.labels) blockLabels[d.name] = { ...disk.labels };
+          }
           return {
             role: m.id === cluster.controlMachineId ? ("control" as const) : ("pod" as const),
             name: m.name ?? m.id,
             labels: { ...(m.labels ?? {}) },
             pointId: point.id,
+            ...(Object.keys(blockLabels).length > 0 ? { blockLabels } : {}),
           };
         }),
       );
@@ -148,7 +155,7 @@ export async function fork(
             const from = point.disks[d.name];
             if (!from) continue;
             // Keep the disk's labels (a PVC disk is found by its PVC's uid), as the fork's.
-            const fromLabels = (await client.disk.get(from)).labels ?? {};
+            const fromLabels = sm.blockLabels?.[d.name] ?? (await client.disk.get(from)).labels ?? {};
             const copy = await retryConflict(() =>
               client.disk.copy(from, { labels: { ...fromLabels, "vkube.cluster": dstName } }, { wait: true }),
             );

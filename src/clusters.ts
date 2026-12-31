@@ -24,6 +24,8 @@ export interface SnapshotRecord {
     readonly name: string;
     readonly labels: Readonly<Record<string, string>>;
     readonly pointId: string;
+    /** Labels of the VM's data disks by device name (a point's frozen disks don't keep them). */
+    readonly blockLabels?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   }[];
   /** Copies of the cluster's PVC disks that no VM had plugged in (so no point holds them). */
   readonly disks?: readonly { readonly diskId: string; readonly labels: Readonly<Record<string, string>> }[];
