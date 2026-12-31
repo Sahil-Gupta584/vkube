@@ -13,6 +13,20 @@ import {
 import { kubeletState, startKubelet, stopKubelet, type KubeletRunner } from "./vkubelet/service.js";
 import { VKubelet } from "./vkubelet/vkubelet.js";
 
+/** A whole-cluster snapshot: one Virtax point per VM (control plane and pods), taken together. */
+export interface SnapshotRecord {
+  readonly name: string;
+  readonly createdAt: string;
+  readonly captureMs: number;
+  readonly machines: readonly {
+    readonly role: "control" | "pod";
+    /** The VM's name in the cluster it was taken of. */
+    readonly name: string;
+    readonly labels: Readonly<Record<string, string>>;
+    readonly pointId: string;
+  }[];
+}
+
 /** A vkube cluster: one control-plane VM, and vkubelet running every pod as its own VM. */
 export interface ClusterRecord {
   readonly name: string;
@@ -24,6 +38,10 @@ export interface ClusterRecord {
   /** The k3s bootstrap token; needed to restart k3s after a fork. */
   readonly token: string;
   readonly kubelet?: KubeletRunner;
+  readonly status?: "running" | "sleeping";
+  readonly snapshots?: readonly SnapshotRecord[];
+  /** Set on a fork: the cluster and snapshot it was made from. */
+  readonly parent?: { readonly cluster: string; readonly snapshot: string };
   readonly createdAt: string;
 }
 
@@ -106,6 +124,13 @@ export class Clusters {
     await writeFile(this.file(cluster.name), JSON.stringify(cluster, null, 2) + "\n", { mode: 0o600 });
   }
 
+  /** Removes a cluster's local files (record, env file, kubeconfig), not its VMs. */
+  async forget(name: string): Promise<void> {
+    await rm(this.file(name), { force: true });
+    await rm(this.envFile(name), { force: true });
+    await rm(this.kubeconfigFile(name), { force: true });
+  }
+
   kubeletState(cluster: ClusterRecord): string {
     return kubeletState(cluster.kubelet);
   }
@@ -178,12 +203,15 @@ export class Clusters {
     }
   }
 
-  /** Stops vkubelet and removes every VM of the cluster (control plane and pods) and its network. */
+  /** Stops vkubelet and removes every VM of the cluster (control plane and pods), its snapshots and network. */
   async destroy(name: string): Promise<number> {
     const cluster = await this.require(name);
     stopKubelet(cluster.kubelet, true);
     const machines = await this.client.machine.list({ labels: { "vkube.cluster": name } });
     await Promise.all(machines.map((m) => this.removeMachine(m.id)));
+    for (const s of cluster.snapshots ?? []) {
+      for (const m of s.machines) await this.client.point.remove(id.point(m.pointId)).catch(() => undefined);
+    }
     await this.client.network.remove(id.network(cluster.networkId)).catch(() => undefined);
     await rm(cluster.kubeconfigPath, { force: true });
     await rm(this.envFile(name), { force: true });
@@ -259,6 +287,28 @@ export class Clusters {
       const reason = m?.waiting ?? m?.calledOff?.why ?? (error instanceof Error ? error.message : String(error));
       throw new Error(`Machine ${machineId} did not start within ${timeoutMs / 1000}s: ${reason}`);
     }
+  }
+
+  /**
+   * The address of a machine started from a point, once Virtax and the guest agree on it.
+   * Right after the start, the guest can still hold the point's (the parent's) address.
+   */
+  async settledIp(machineId: MachineId): Promise<string> {
+    let last = "";
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const m = await this.client.machine.get(machineId);
+      const apiIp = ipOf(m);
+      const res = await this.client.machine.exec(machineId, [
+        "sh",
+        "-c",
+        "ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1 | head -n 1",
+      ]);
+      const guestIp = new TextDecoder().decode(res.output).trim();
+      if (apiIp && apiIp === guestIp) return apiIp;
+      last = `Virtax says ${apiIp ?? "none"}, the guest has ${guestIp || "none"}`;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    throw new Error(`Machine ${machineId} has no settled address: ${last}.`);
   }
 
   async removeMachine(machineId: string): Promise<void> {

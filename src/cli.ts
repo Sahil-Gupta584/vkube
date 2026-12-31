@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Clusters } from "./clusters.js";
+import { fork, save, sleep, wake } from "./lifecycle.js";
 import { openVirtax } from "./virtax.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -85,6 +86,58 @@ program
     await withClusters(async (clusters) => {
       const removed = await clusters.destroy(name);
       console.log(`Destroyed ${name}: ${removed} VMs and its network`);
+    });
+  });
+
+program
+  .command("save")
+  .alias("snapshot")
+  .argument("<name>", "Cluster name")
+  .argument("<snapshot>", "Snapshot name")
+  .description("Snapshot the whole cluster: memory and disks of the control-plane VM and every pod VM")
+  .action(async (name: string, snapshot: string) => {
+    await withClusters(async (clusters) => {
+      const s = await save(clusters, name, snapshot);
+      console.log(`Saved ${name}@${s.name}: ${s.machines.length} VMs in ${fmtMs(s.captureMs)}`);
+    });
+  });
+
+program
+  .command("fork")
+  .argument("<source>", "Cluster to fork")
+  .argument("<name>", "Name of the new cluster")
+  .option("--from <snapshot>", "Snapshot to fork from (default: take one now)")
+  .description("Copy a cluster, with its running pods and their memory, onto a new isolated network")
+  .action(async (source: string, name: string, cmdOpts: { from?: string }) => {
+    await withClusters(async (clusters) => {
+      const start = Date.now();
+      const { cluster, snapshot } = await fork(clusters, source, name, cmdOpts.from);
+      console.log(`Forked ${source}@${snapshot} -> ${cluster.name} in ${fmtMs(Date.now() - start)}: control plane ${cluster.controlIp}`);
+      console.log(`Kubeconfig: ${cluster.kubeconfigPath}`);
+    });
+  });
+
+program
+  .command("sleep")
+  .argument("<name>", "Cluster name")
+  .description("Hibernate every VM of the cluster (no CPU or RAM used) and stop its vkubelet")
+  .action(async (name: string) => {
+    await withClusters(async (clusters) => {
+      const start = Date.now();
+      const n = await sleep(clusters, name);
+      console.log(`${name} is asleep: ${n} VMs hibernated in ${fmtMs(Date.now() - start)}`);
+    });
+  });
+
+program
+  .command("wake")
+  .argument("<name>", "Cluster name")
+  .description("Wake every VM of the cluster and start its vkubelet again")
+  .action(async (name: string) => {
+    await withClusters(async (clusters) => {
+      const start = Date.now();
+      const n = await wake(clusters, name);
+      console.log(`${name} is awake: ${n} VMs woken, node "virtax" Ready in ${fmtMs(Date.now() - start)}`);
     });
   });
 
