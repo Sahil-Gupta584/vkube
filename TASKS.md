@@ -14,7 +14,7 @@ Status: `[ ]` todo · `[x]` done · `[!]` stuck, needs a discussion (see its not
 6. [x] **Demo script** (`DEMO.md`) for the 3-minute video. Recording and submitting is for Sahil.
 
 ## Should have
-7. [ ] **`kubectl logs`** through a relay in the control VM (a VM can't open connections to dull-seal).
+7. [x] **`kubectl logs`** through a relay in the control VM (a VM can't open connections to dull-seal). *Live: 10/10 (logs, `--tail`, `--timestamps`, `-f`, a missing pod fails cleanly, the kubelet port refuses clients without the API server's certificate, after a vkubelet restart, in a fork, after sleep/wake). Found and fixed: the relay's start script killed itself (`pkill -f` matched its own command line); `create` now waits for the default service account, without which the first pod is refused.*
 8. [ ] **Secrets and ConfigMaps** → Virtax secret stores, given to the pod VM as env vars and files.
 9. [ ] **PVC → Virtax disk**, attached to the pod VM at its `mountPath`.
 

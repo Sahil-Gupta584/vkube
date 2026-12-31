@@ -8,13 +8,35 @@ export interface MachinePlan {
   readonly command?: readonly string[];
   readonly args?: readonly string[];
   readonly env: Readonly<Record<string, string>>;
+  /** Env vars whose value comes from the pod's secret store: env name → store key. */
+  readonly secretEnv: Readonly<Record<string, string>>;
+  /** Files written into the VM from the pod's secret store (Secret and ConfigMap volumes). */
+  readonly files: readonly PlannedFile[];
+  /** The pod's secret store: store key → value. Empty when the pod needs none. */
+  readonly store: Readonly<Record<string, string>>;
   readonly cpus: number;
   readonly memoryBytes: number;
   readonly whenItEnds: "stop" | "restart" | "restart-on-failure";
   readonly labels: Readonly<Record<string, string>>;
 }
 
-export type Plan = { readonly plan: MachinePlan } | { readonly unsupported: string };
+export interface PlannedFile {
+  readonly path: string;
+  readonly storeKey: string;
+  readonly mode: number;
+}
+
+/** The Secrets (decoded) and ConfigMaps a pod refers to, by name, as vkubelet read them. */
+export interface PodRefs {
+  readonly secrets: ReadonlyMap<string, Readonly<Record<string, string>>>;
+  readonly configMaps: ReadonlyMap<string, Readonly<Record<string, string>>>;
+}
+
+export type Plan =
+  | { readonly plan: MachinePlan }
+  | { readonly unsupported: string }
+  /** A Secret, ConfigMap or key it needs isn't there (yet): Kubernetes' CreateContainerConfigError. */
+  | { readonly missing: string };
 
 const MiB = 1024 ** 2;
 /** Memory steps of a Virtax machine, and the smallest pod VM vkubelet makes. */
@@ -68,25 +90,152 @@ export function machineName(clusterName: string, namespace: string, podName: str
   return raw.slice(0, 63).replace(/-+$/, "");
 }
 
-function envOf(container: V1Container, pod: V1Pod, nodeName: string): Record<string, string> | string {
+function envOf(
+  container: V1Container,
+  pod: V1Pod,
+  nodeName: string,
+  refs: PodRefs,
+  store: StoreBuilder,
+): { env: Record<string, string>; secretEnv: Record<string, string> } | { missing: string } | { unsupported: string } {
   const env: Record<string, string> = {};
+  const secretEnv: Record<string, string> = {};
+  // envFrom first: explicit env entries override it, as in Kubernetes.
+  for (const from of container.envFrom ?? []) {
+    const prefix = from.prefix ?? "";
+    if (from.configMapRef?.name) {
+      const cm = refs.configMaps.get(from.configMapRef.name);
+      if (!cm) {
+        if (from.configMapRef.optional) continue;
+        return { missing: `configmap ${from.configMapRef.name}` };
+      }
+      for (const [k, v] of Object.entries(cm)) env[prefix + k] = v;
+    } else if (from.secretRef?.name) {
+      const s = refs.secrets.get(from.secretRef.name);
+      if (!s) {
+        if (from.secretRef.optional) continue;
+        return { missing: `secret ${from.secretRef.name}` };
+      }
+      for (const [k, v] of Object.entries(s)) secretEnv[prefix + k] = store.key(`secret/${from.secretRef.name}/${k}`, v);
+    }
+  }
   for (const e of container.env ?? []) {
-    if (e.value !== undefined) {
-      env[e.name] = e.value;
+    delete env[e.name];
+    delete secretEnv[e.name];
+    if (e.value !== undefined || !e.valueFrom) {
+      env[e.name] = e.value ?? "";
       continue;
     }
-    const field = e.valueFrom?.fieldRef?.fieldPath;
+    const field = e.valueFrom.fieldRef?.fieldPath;
+    const cmRef = e.valueFrom.configMapKeyRef;
+    const sRef = e.valueFrom.secretKeyRef;
     if (field === "metadata.name") env[e.name] = pod.metadata?.name ?? "";
     else if (field === "metadata.namespace") env[e.name] = pod.metadata?.namespace ?? "default";
     else if (field === "spec.nodeName") env[e.name] = nodeName;
-    else if (e.valueFrom) return `env ${e.name} uses valueFrom, which vkubelet does not support yet`;
-    else env[e.name] = "";
+    else if (field === "metadata.uid") env[e.name] = pod.metadata?.uid ?? "";
+    else if (cmRef) {
+      const v = refs.configMaps.get(cmRef.name ?? "")?.[cmRef.key];
+      if (v === undefined) {
+        if (cmRef.optional) continue;
+        return { missing: `key ${cmRef.key} of configmap ${cmRef.name}` };
+      }
+      env[e.name] = v;
+    } else if (sRef) {
+      const v = refs.secrets.get(sRef.name ?? "")?.[sRef.key];
+      if (v === undefined) {
+        if (sRef.optional) continue;
+        return { missing: `key ${sRef.key} of secret ${sRef.name}` };
+      }
+      secretEnv[e.name] = store.key(`secret/${sRef.name}/${sRef.key}`, v);
+    } else {
+      return { unsupported: `env ${e.name} uses a valueFrom vkubelet does not support yet` };
+    }
   }
-  return env;
+  return { env, secretEnv };
 }
 
-/** The Virtax machine that runs `pod`, or why vkubelet can't run it. */
-export function planMachine(pod: V1Pod, clusterName: string, nodeName: string): Plan {
+/** Secret and ConfigMap volumes → files written into the VM from the pod's secret store. */
+function filesOf(
+  pod: V1Pod,
+  container: V1Container,
+  refs: PodRefs,
+  store: StoreBuilder,
+): { files: PlannedFile[] } | { missing: string } {
+  const files: PlannedFile[] = [];
+  const volumes = new Map((pod.spec?.volumes ?? []).map((v) => [v.name, v]));
+  for (const mount of container.volumeMounts ?? []) {
+    const vol = volumes.get(mount.name);
+    if (!vol) continue;
+    const source = vol.secret
+      ? { kind: "secret", name: vol.secret.secretName ?? "", items: vol.secret.items, mode: vol.secret.defaultMode, optional: vol.secret.optional, data: refs.secrets.get(vol.secret.secretName ?? "") }
+      : vol.configMap
+        ? { kind: "configmap", name: vol.configMap.name ?? "", items: vol.configMap.items, mode: vol.configMap.defaultMode, optional: vol.configMap.optional, data: refs.configMaps.get(vol.configMap.name ?? "") }
+        : undefined;
+    if (!source) continue;
+    if (!source.data) {
+      if (source.optional) continue;
+      return { missing: `${source.kind} ${source.name}` };
+    }
+    const entries = source.items?.length
+      ? source.items.map((i) => ({ key: i.key, path: i.path, mode: i.mode }))
+      : Object.keys(source.data).map((key) => ({ key, path: key, mode: undefined as number | undefined }));
+    const dir = mount.mountPath.replace(/\/+$/, "");
+    for (const { key, path, mode } of entries) {
+      const value = source.data[key];
+      if (value === undefined) {
+        if (source.optional) continue;
+        return { missing: `key ${key} of ${source.kind} ${source.name}` };
+      }
+      files.push({
+        path: mount.subPath ? dir : `${dir}/${path}`,
+        storeKey: store.key(`${source.kind}/${source.name}/${key}`, value),
+        mode: mode ?? source.mode ?? 0o644,
+      });
+      if (mount.subPath) break;
+    }
+  }
+  return { files };
+}
+
+/** Collects the values a pod's VM needs from a secret store, one store key per distinct value. */
+class StoreBuilder {
+  readonly values: Record<string, string> = {};
+  private readonly keys = new Map<string, string>();
+  key(source: string, value: string): string {
+    let k = this.keys.get(source);
+    if (!k) {
+      k = `k${this.keys.size + 1}`;
+      this.keys.set(source, k);
+      this.values[k] = value;
+    }
+    return k;
+  }
+}
+
+/** The Secrets and ConfigMaps a pod refers to (by name, in the pod's namespace). */
+export function referencedObjects(pod: V1Pod): { secrets: Set<string>; configMaps: Set<string> } {
+  const secrets = new Set<string>();
+  const configMaps = new Set<string>();
+  for (const c of pod.spec?.containers ?? []) {
+    for (const f of c.envFrom ?? []) {
+      if (f.secretRef?.name) secrets.add(f.secretRef.name);
+      if (f.configMapRef?.name) configMaps.add(f.configMapRef.name);
+    }
+    for (const e of c.env ?? []) {
+      if (e.valueFrom?.secretKeyRef?.name) secrets.add(e.valueFrom.secretKeyRef.name);
+      if (e.valueFrom?.configMapKeyRef?.name) configMaps.add(e.valueFrom.configMapKeyRef.name);
+    }
+  }
+  for (const v of pod.spec?.volumes ?? []) {
+    if (v.secret?.secretName) secrets.add(v.secret.secretName);
+    if (v.configMap?.name) configMaps.add(v.configMap.name);
+  }
+  return { secrets, configMaps };
+}
+
+const NO_REFS: PodRefs = { secrets: new Map(), configMaps: new Map() };
+
+/** The Virtax machine that runs `pod`, or why vkubelet can't run it (yet). */
+export function planMachine(pod: V1Pod, clusterName: string, nodeName: string, refs: PodRefs = NO_REFS): Plan {
   const spec = pod.spec;
   if (!spec) return { unsupported: "the pod has no spec" };
   if (spec.containers.length !== 1) {
@@ -97,8 +246,12 @@ export function planMachine(pod: V1Pod, clusterName: string, nodeName: string): 
   }
   const c = spec.containers[0]!;
   if (!c.image) return { unsupported: "the container has no image" };
-  const env = envOf(c, pod, nodeName);
-  if (typeof env === "string") return { unsupported: env };
+  const store = new StoreBuilder();
+  const envs = envOf(c, pod, nodeName, refs, store);
+  if ("missing" in envs || "unsupported" in envs) return envs;
+  const files = filesOf(pod, c, refs, store);
+  if ("missing" in files) return files;
+  const env = envs.env;
 
   const res = c.resources;
   const cpus = parseCpu(res?.limits?.["cpu"] ?? res?.requests?.["cpu"]);
@@ -113,6 +266,9 @@ export function planMachine(pod: V1Pod, clusterName: string, nodeName: string): 
       ...(c.command && c.command.length > 0 ? { command: c.command } : {}),
       ...(c.args && c.args.length > 0 ? { args: c.args } : {}),
       env,
+      secretEnv: envs.secretEnv,
+      files: files.files,
+      store: store.values,
       cpus,
       memoryBytes,
       whenItEnds,

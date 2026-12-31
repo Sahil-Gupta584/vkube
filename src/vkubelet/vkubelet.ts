@@ -8,9 +8,9 @@ import {
   type V1Pod,
   type V1Service,
 } from "@kubernetes/client-node";
-import { failed, id, type Client, type Machine, type MachineId, type NetworkId } from "virtax";
+import { failed, id, type Client, type Machine, type MachineId, type NetworkId, type SecretRef } from "virtax";
 import { KubeletApi } from "./kubeletApi.js";
-import { POD_ROLE, planMachine, podStatusFor, statusKey } from "./translate.js";
+import { POD_ROLE, planMachine, podStatusFor, referencedObjects, statusKey, type PodRefs } from "./translate.js";
 
 export interface VKubeletOptions {
   /** The vkube cluster this node belongs to (machine labels, names). */
@@ -294,12 +294,48 @@ export class VKubelet {
     this.log(`${podKey(pod)} → ${status.phase}${status.podIP ? ` ${status.podIP}` : ""}${waiting ? ` (${waiting.reason})` : ""}`);
   }
 
+  /** Reads the Secrets (decoded) and ConfigMaps a pod refers to; missing ones are left out. */
+  private async readRefs(pod: V1Pod): Promise<PodRefs> {
+    const namespace = pod.metadata?.namespace ?? "default";
+    const { secrets, configMaps } = referencedObjects(pod);
+    const out = { secrets: new Map<string, Record<string, string>>(), configMaps: new Map<string, Record<string, string>>() };
+    for (const name of secrets) {
+      try {
+        const s = await this.core.readNamespacedSecret({ name, namespace });
+        const data: Record<string, string> = {};
+        for (const [k, v] of Object.entries(s.data ?? {})) data[k] = Buffer.from(v, "base64").toString("utf8");
+        for (const [k, v] of Object.entries(s.stringData ?? {})) data[k] = v;
+        out.secrets.set(name, data);
+      } catch (error) {
+        if (!isNotFound(error)) throw error;
+      }
+    }
+    for (const name of configMaps) {
+      try {
+        const cm = await this.core.readNamespacedConfigMap({ name, namespace });
+        const data: Record<string, string> = { ...(cm.data ?? {}) };
+        for (const [k, v] of Object.entries(cm.binaryData ?? {})) data[k] = Buffer.from(v, "base64").toString("utf8");
+        out.configMaps.set(name, data);
+      } catch (error) {
+        if (!isNotFound(error)) throw error;
+      }
+    }
+    return out;
+  }
+
   private async createMachine(pod: V1Pod): Promise<void> {
     const uid = pod.metadata!.uid!;
-    const planned = planMachine(pod, this.opts.clusterName, this.nodeName);
+    const planned = planMachine(pod, this.opts.clusterName, this.nodeName, await this.readRefs(pod));
     if ("unsupported" in planned) {
       await this.writeStatus(pod, undefined, { reason: "Unsupported", message: planned.unsupported });
       this.failures.set(uid, { reason: "Unsupported", message: planned.unsupported, retryAt: Number.MAX_SAFE_INTEGER });
+      return;
+    }
+    if ("missing" in planned) {
+      // Kubernetes' CreateContainerConfigError: try again once the object may exist.
+      const message = `${planned.missing} not found`;
+      this.failures.set(uid, { reason: "CreateContainerConfigError", message, retryAt: Date.now() + 5_000 });
+      await this.writeStatus(pod, undefined, { reason: "CreateContainerConfigError", message });
       return;
     }
     const { plan } = planned;
@@ -310,6 +346,17 @@ export class VKubelet {
         name: `${plan.name}-boot`,
         labels: plan.labels,
       });
+      // The pod's Secret and ConfigMap values go into a secret store of its own; the VM gets
+      // them as variables and files, and the store is removed with the VM.
+      const hasStore = Object.keys(plan.store).length > 0;
+      await this.removeStores(uid); // a store left by an earlier, failed attempt
+      const store = hasStore
+        ? await this.client.secret.createStore({ name: plan.name, labels: plan.labels, secrets: plan.store })
+        : undefined;
+      const env: Record<string, string | SecretRef> = { ...plan.env };
+      if (store) {
+        for (const [name, key] of Object.entries(plan.secretEnv)) env[name] = this.client.secret.ref(store, key);
+      }
       await this.client.machine.create({
         name: plan.name,
         labels: plan.labels,
@@ -318,7 +365,10 @@ export class VKubelet {
         from: image,
         ...(plan.command ? { command: plan.command } : {}),
         ...(plan.args ? { args: plan.args } : {}),
-        env: plan.env,
+        env,
+        ...(store && plan.files.length > 0
+          ? { files: plan.files.map((f) => ({ path: f.path, secret: this.client.secret.ref(store, f.storeKey), mode: f.mode })) }
+          : {}),
         whenItEnds: plan.whenItEnds,
         devices: [this.client.machine.device.net({ name: "eth0", network: this.opts.networkId })],
       });
@@ -360,6 +410,16 @@ export class VKubelet {
     } finally {
       this.names.delete(machine.id);
     }
+    await this.removeStores(machine.labels?.["vkube.pod.uid"]);
+  }
+
+  /** Removes the secret stores made for a pod (once its VM no longer uses them). */
+  private async removeStores(uid: string | undefined): Promise<void> {
+    if (!uid) return;
+    const stores = await this.client.secret.listStores({
+      labels: { "vkube.cluster": this.opts.clusterName, "vkube.pod.uid": uid },
+    });
+    for (const s of stores) await this.client.secret.removeStore(s.id).catch(() => undefined);
   }
 
   // ---- services -----------------------------------------------------------------------

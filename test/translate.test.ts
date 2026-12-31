@@ -8,6 +8,7 @@ import {
   parseMemory,
   planMachine,
   podStatusFor,
+  referencedObjects,
 } from "../src/vkubelet/translate.js";
 
 const MiB = 1024 ** 2;
@@ -72,10 +73,67 @@ describe("pod → Virtax machine", () => {
   it("refuses what it can't run yet", () => {
     const two = pod({ containers: [{ name: "a", image: "x" }, { name: "b", image: "y" }] });
     assert.ok("unsupported" in planMachine(two, "demo", "virtax"));
-    const secretEnv = pod({
-      containers: [{ name: "a", image: "x", env: [{ name: "S", valueFrom: { secretKeyRef: { name: "s", key: "k" } } }] }],
+  });
+
+  it("puts Secret and ConfigMap values in the pod's store, as env vars and files", () => {
+    const p = pod({
+      containers: [{
+        name: "a",
+        image: "x",
+        env: [
+          { name: "PASSWORD", valueFrom: { secretKeyRef: { name: "db", key: "password" } } },
+          { name: "MODE", valueFrom: { configMapKeyRef: { name: "cfg", key: "mode" } } },
+          { name: "OVERRIDE", value: "explicit" },
+        ],
+        envFrom: [{ configMapRef: { name: "cfg" }, prefix: "CFG_" }, { secretRef: { name: "db" } }],
+        volumeMounts: [
+          { name: "creds", mountPath: "/etc/creds" },
+          { name: "conf", mountPath: "/etc/app/" },
+        ],
+      }],
+      volumes: [
+        { name: "creds", secret: { secretName: "db", defaultMode: 0o400 } },
+        { name: "conf", configMap: { name: "cfg", items: [{ key: "mode", path: "mode.txt" }] } },
+      ],
     });
-    assert.ok("unsupported" in planMachine(secretEnv, "demo", "virtax"));
+    const refs = {
+      secrets: new Map([["db", { password: "s3cret", OVERRIDE: "from-secret" }]]),
+      configMaps: new Map([["cfg", { mode: "fast" }]]),
+    };
+    const r = planMachine(p, "demo", "virtax", refs);
+    assert.ok("plan" in r);
+    const { env, secretEnv, files, store } = r.plan;
+    assert.equal(env["MODE"], "fast");
+    assert.equal(env["CFG_mode"], "fast");
+    assert.equal(env["OVERRIDE"], "explicit");
+    assert.equal(secretEnv["OVERRIDE"], undefined, "an explicit env entry wins over envFrom");
+    assert.equal(store[secretEnv["PASSWORD"]!], "s3cret");
+    assert.equal(store[secretEnv["password"]!], "s3cret");
+    assert.ok(!Object.values(env).includes("s3cret"), "secret values never go into plain env");
+    const byPath = new Map(files.map((f) => [f.path, f]));
+    assert.equal(store[byPath.get("/etc/creds/password")!.storeKey], "s3cret");
+    assert.equal(byPath.get("/etc/creds/password")!.mode, 0o400);
+    assert.equal(store[byPath.get("/etc/app/mode.txt")!.storeKey], "fast");
+    assert.equal(byPath.get("/etc/app/mode.txt")!.mode, 0o644);
+    assert.equal(Object.values(store).filter((v) => v === "s3cret").length, 1, "one store key per Secret key");
+  });
+
+  it("reports a missing Secret or ConfigMap, and skips optional ones", () => {
+    const need = pod({ containers: [{ name: "a", image: "x", env: [{ name: "P", valueFrom: { secretKeyRef: { name: "nope", key: "k" } } }] }] });
+    const r = planMachine(need, "demo", "virtax");
+    assert.ok("missing" in r && r.missing.includes("nope"));
+    const optional = pod({ containers: [{ name: "a", image: "x", env: [{ name: "P", valueFrom: { secretKeyRef: { name: "nope", key: "k", optional: true } } }] }] });
+    assert.ok("plan" in planMachine(optional, "demo", "virtax"));
+  });
+
+  it("lists the Secrets and ConfigMaps a pod refers to", () => {
+    const p = pod({
+      containers: [{ name: "a", image: "x", envFrom: [{ secretRef: { name: "s1" } }], env: [{ name: "C", valueFrom: { configMapKeyRef: { name: "c1", key: "k" } } }] }],
+      volumes: [{ name: "v", secret: { secretName: "s2" } }, { name: "w", configMap: { name: "c2" } }],
+    });
+    const refs = referencedObjects(p);
+    assert.deepEqual([...refs.secrets].sort(), ["s1", "s2"]);
+    assert.deepEqual([...refs.configMaps].sort(), ["c1", "c2"]);
   });
 
   it("reports Pending while there is no machine, Running with the machine's IP", () => {
