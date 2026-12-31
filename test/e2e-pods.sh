@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Live test of pods as VMs: vkube up, then plain kubectl, then vkube down. Run it on the Virtax
+# Live test of pods as VMs: vkube create, then plain kubectl, then vkube destroy. Run it on the Virtax
 # server after `npm run build`:  VIRTAX_API=... VIRTAX_API_KEY=... bash test/e2e-pods.sh
 # Needs `vx` and `node` on PATH. Uses its own state, so your clusters are not touched.
 set -u
 : "${VIRTAX_API:?set VIRTAX_API}" "${VIRTAX_API_KEY:?set VIRTAX_API_KEY}"
 cd "$(dirname "$0")/.."
 WORK=$(mktemp -d)
-S=$WORK/state.json
+S=$WORK
 V="node dist/src/cli.js --state $S"
 export KUBECONFIG=$WORK/kubeconfigs/demo.yaml
 KUBECTL=$(command -v kubectl || echo "$WORK/kubectl")
@@ -21,8 +21,8 @@ running() { $K get pods -l app=web -o jsonpath='{range .items[*]}{.status.phase}
 wait_running() { for _ in $(seq 1 80); do [ "$(running)" = "$1" ] && return 0; sleep 3; done; return 1; }
 wait_vms() { for _ in $(seq 1 60); do [ "$(podvms)" = "$1" ] && return 0; sleep 3; done; return 1; }
 
-echo "=== vkube up demo"; T=$(date +%s)
-$V up demo || { echo "up failed"; tail -30 "$WORK/pod-clusters/demo-vkubelet.log"; exit 1; }
+echo "=== vkube create demo"; T=$(date +%s)
+$V create demo || { echo "up failed"; tail -30 "$WORK/clusters/demo-vkubelet.log"; exit 1; }
 echo "    ($(( $(date +%s) - T ))s)"
 check "node virtax is Ready" '$K get node virtax -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}" | grep -q True'
 $K get nodes -o wide
@@ -60,8 +60,8 @@ echo; echo "=== kubectl delete deployment web"
 $K delete deployment web >/dev/null; $K delete service web >/dev/null
 check "all web pod VMs removed" 'wait_vms 0'
 
-echo; echo "=== vkube down demo"
-$V down demo
-check "nothing left from demo" '! vx machine list 2>/dev/null | grep -q " demo-" && ! vx network list 2>/dev/null | grep -q "vkp-demo"'
+echo; echo "=== vkube destroy demo"
+$V destroy demo
+check "nothing left from demo" '! vx machine list 2>/dev/null | grep -q " demo-" && ! vx network list 2>/dev/null | grep -q "vk-demo"'
 echo; echo "RESULT: $PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]

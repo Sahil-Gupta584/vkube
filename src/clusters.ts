@@ -1,27 +1,27 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
 import { dirname, resolve } from "node:path";
 import { CoreV1Api, KubeConfig } from "@kubernetes/client-node";
-import { GiB, failed, id, type Client, type OciMachine } from "virtax";
+import { GiB, failed, id, type Client, type Machine, type MachineId, type OciMachine } from "virtax";
 import {
   DEFAULT_BASE_IMAGE,
   DEFAULT_K3S_VERSION,
-  bootstrapK3sNode,
   fetchKubeconfig,
   generateK3sToken,
-} from "../k3s.js";
-import { kubeletState, startKubelet, stopKubelet, type KubeletRunner } from "./service.js";
-import { VKubelet } from "./vkubelet.js";
+  startControlPlane,
+} from "./k3s.js";
+import { kubeletState, startKubelet, stopKubelet, type KubeletRunner } from "./vkubelet/service.js";
+import { VKubelet } from "./vkubelet/vkubelet.js";
 
-/** A pods-as-VMs cluster: one control-plane VM, and vkubelet turning pods into VMs. */
-export interface PodCluster {
+/** A vkube cluster: one control-plane VM, and vkubelet running every pod as its own VM. */
+export interface ClusterRecord {
   readonly name: string;
   readonly networkId: string;
   readonly controlMachineId: string;
   readonly controlIp: string;
   readonly kubeconfigPath: string;
   readonly logPath: string;
-  /** The k3s join/bootstrap token; needed to restart k3s after a fork. */
+  /** The k3s bootstrap token; needed to restart k3s after a fork. */
   readonly token: string;
   readonly kubelet?: KubeletRunner;
   readonly createdAt: string;
@@ -32,38 +32,81 @@ export interface VirtaxAccess {
   readonly apiKey?: string;
 }
 
-export class PodClusters {
-  private readonly dir: string;
+export const NAME_RE = /^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/;
 
-  /** `stateFile` is vkube's state.json; pod clusters live beside it under pod-clusters/. */
+export function assertName(name: string, what: string): void {
+  if (!NAME_RE.test(name)) {
+    throw new Error(`Invalid ${what} "${name}": use up to 32 lowercase letters, digits and hyphens.`);
+  }
+}
+
+export function ipOf(machine: Machine): string | undefined {
+  const net = machine.devices.find((d) => d.kind === "net");
+  return net?.kind === "net" ? net.ip : undefined;
+}
+
+export class Clusters {
+  readonly dir: string;
+
+  /** Cluster records live in `<stateDir>/clusters/`, kubeconfigs in `<stateDir>/kubeconfigs/`. */
   constructor(
-    private readonly client: Client,
-    private readonly stateFile: string,
+    readonly client: Client,
+    readonly stateDir: string,
     private readonly access: VirtaxAccess,
+    private readonly cliPath: string,
   ) {
-    this.dir = resolve(dirname(stateFile), "pod-clusters");
+    this.dir = resolve(stateDir, "clusters");
   }
 
   private file(name: string): string {
     return resolve(this.dir, `${name}.json`);
   }
 
-  async get(name: string): Promise<PodCluster | undefined> {
+  envFile(name: string): string {
+    return resolve(this.dir, `${name}.env`);
+  }
+
+  kubeconfigFile(name: string): string {
+    return resolve(this.stateDir, "kubeconfigs", `${name}.yaml`);
+  }
+
+  async get(name: string): Promise<ClusterRecord | undefined> {
     try {
-      return JSON.parse(await readFile(this.file(name), "utf8")) as PodCluster;
+      return JSON.parse(await readFile(this.file(name), "utf8")) as ClusterRecord;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw error;
     }
   }
 
-  private async put(cluster: PodCluster): Promise<void> {
+  async require(name: string): Promise<ClusterRecord> {
+    const c = await this.get(name);
+    if (!c) throw new Error(`Cluster "${name}" not found.`);
+    return c;
+  }
+
+  async list(): Promise<ClusterRecord[]> {
+    let files: string[];
+    try {
+      files = await readdir(this.dir);
+    } catch {
+      return [];
+    }
+    const names = files.filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort();
+    const out: ClusterRecord[] = [];
+    for (const n of names) {
+      const c = await this.get(n);
+      if (c) out.push(c);
+    }
+    return out;
+  }
+
+  async put(cluster: ClusterRecord): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     await writeFile(this.file(cluster.name), JSON.stringify(cluster, null, 2) + "\n", { mode: 0o600 });
   }
 
-  /** vkubelet's state for a cluster: `active`/`inactive`/`failed` (systemd), `running`/`gone` (process). */
-  kubeletState(cluster: PodCluster): string {
+  kubeletState(cluster: ClusterRecord): string {
     return kubeletState(cluster.kubelet);
   }
 
@@ -71,16 +114,13 @@ export class PodClusters {
    * Makes the control-plane VM (k3s without a kubelet), writes the kubeconfig, and starts
    * vkubelet as a systemd service on this computer.
    */
-  async up(options: { name: string; cliPath: string }): Promise<PodCluster> {
-    const { name } = options;
-    if (!/^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$/.test(name)) {
-      throw new Error(`Invalid cluster name "${name}": use lowercase letters, numbers, and hyphens.`);
-    }
+  async create(name: string): Promise<ClusterRecord> {
+    assertName(name, "cluster name");
     if (await this.get(name)) throw new Error(`Cluster "${name}" already exists.`);
 
-    const labels = { "vkube.cluster": name, "vkube.mode": "pods" };
-    const network = await this.client.network.create({ name: `vkp-${name}`, labels });
-    let controlId: string | undefined;
+    const labels = { "vkube.cluster": name };
+    const network = await this.client.network.create({ name: `vk-${name}`, labels });
+    let controlId: MachineId | undefined;
     let runner: KubeletRunner | undefined;
     try {
       const image = await this.client.image.oci(DEFAULT_BASE_IMAGE, {
@@ -89,7 +129,7 @@ export class PodClusters {
       });
       const machine = await this.client.machine.create({
         name: `${name}-control`,
-        labels: { ...labels, "vkube.role": "server" },
+        labels: { ...labels, "vkube.role": "control" },
         cpus: 2,
         memory: GiB(2),
         from: image,
@@ -97,59 +137,50 @@ export class PodClusters {
         devices: [this.client.machine.device.net({ name: "eth0", network: network.id })],
       });
       controlId = machine.id;
-      const running = await this.client.machine.until(machine.id, "running", {
-        signal: AbortSignal.timeout(180_000),
-      });
-      const net = running.devices.find((d) => d.kind === "net");
-      const ip = net?.kind === "net" ? net.ip : undefined;
+      const running = await this.untilRunning(machine.id);
+      const ip = ipOf(running);
       if (!ip || running.kind !== "oci") throw new Error(`Control machine ${running.id} has no address.`);
 
       const token = generateK3sToken();
-      await bootstrapK3sNode({
+      await startControlPlane({
         client: this.client,
         machine: running as OciMachine,
-        role: "server",
         clusterName: name,
-        nodeName: "control",
         token,
         k3sVersion: DEFAULT_K3S_VERSION,
-        nodeIp: ip,
-        controlPlaneOnly: true,
+        ip,
       });
 
-      const kubeconfigPath = resolve(dirname(this.stateFile), "kubeconfigs", `${name}.yaml`);
-      await mkdir(dirname(kubeconfigPath), { recursive: true });
-      await writeFile(kubeconfigPath, await fetchKubeconfig(this.client, running.id, ip), { mode: 0o600 });
-
-      const cluster: PodCluster = {
+      const cluster: ClusterRecord = {
         name,
         networkId: network.id,
         controlMachineId: running.id,
         controlIp: ip,
-        kubeconfigPath,
+        kubeconfigPath: this.kubeconfigFile(name),
         logPath: resolve(this.dir, `${name}-vkubelet.log`),
         token,
         createdAt: new Date().toISOString(),
       };
+      await this.writeKubeconfig(cluster);
       await this.put(cluster);
-      runner = await this.launchKubelet(cluster, options.cliPath);
+      runner = await this.launchKubelet(cluster);
       const started = { ...cluster, kubelet: runner };
       await this.put(started);
-      await this.waitForNode(kubeconfigPath);
+      await this.waitForNode(started);
       return started;
     } catch (error) {
       stopKubelet(runner, true);
       if (controlId) await this.removeMachine(controlId);
       await this.client.network.remove(network.id).catch(() => undefined);
       await rm(this.file(name), { force: true });
+      await rm(this.envFile(name), { force: true });
       throw error;
     }
   }
 
   /** Stops vkubelet and removes every VM of the cluster (control plane and pods) and its network. */
-  async down(name: string): Promise<number> {
-    const cluster = await this.get(name);
-    if (!cluster) throw new Error(`Cluster "${name}" not found.`);
+  async destroy(name: string): Promise<number> {
+    const cluster = await this.require(name);
     stopKubelet(cluster.kubelet, true);
     const machines = await this.client.machine.list({ labels: { "vkube.cluster": name } });
     await Promise.all(machines.map((m) => this.removeMachine(m.id)));
@@ -162,8 +193,7 @@ export class PodClusters {
 
   /** Runs vkubelet for a cluster in this process until it is stopped (what the service runs). */
   async runKubelet(name: string): Promise<void> {
-    const cluster = await this.get(name);
-    if (!cluster) throw new Error(`Cluster "${name}" not found.`);
+    const cluster = await this.require(name);
     const kc = new KubeConfig();
     kc.loadFromFile(cluster.kubeconfigPath);
     const kubelet = new VKubelet(this.client, kc, {
@@ -182,15 +212,17 @@ export class PodClusters {
     });
   }
 
-  private envFile(name: string): string {
-    return resolve(this.dir, `${name}.env`);
+  async writeKubeconfig(cluster: ClusterRecord): Promise<void> {
+    await mkdir(dirname(cluster.kubeconfigPath), { recursive: true });
+    const kc = await fetchKubeconfig(this.client, id.machine(cluster.controlMachineId), cluster.controlIp);
+    await writeFile(cluster.kubeconfigPath, kc, { mode: 0o600 });
   }
 
-  private launchKubelet(cluster: PodCluster, cliPath: string): Promise<KubeletRunner> {
+  launchKubelet(cluster: ClusterRecord): Promise<KubeletRunner> {
     return startKubelet({
       cluster: cluster.name,
-      cliPath,
-      stateFile: this.stateFile,
+      cliPath: this.cliPath,
+      stateDir: this.stateDir,
       logPath: cluster.logPath,
       envFile: this.envFile(cluster.name),
       virtaxApi: this.access.endpoint,
@@ -198,24 +230,38 @@ export class PodClusters {
     });
   }
 
-  private async waitForNode(kubeconfigPath: string): Promise<void> {
+  /** Waits until vkubelet has registered node "virtax" Ready, with a lease renewed from now on. */
+  async waitForNode(cluster: ClusterRecord, timeoutMs = 90_000): Promise<void> {
     const kc = new KubeConfig();
-    kc.loadFromFile(kubeconfigPath);
+    kc.loadFromFile(cluster.kubeconfigPath);
     const core = kc.makeApiClient(CoreV1Api);
-    const deadline = Date.now() + 60_000;
+    const since = Date.now() - 2_000;
+    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       try {
         const node = await core.readNode({ name: "virtax" });
-        if (node.status?.conditions?.some((c) => c.type === "Ready" && c.status === "True")) return;
+        const ready = node.status?.conditions?.find((c) => c.type === "Ready");
+        const beat = ready?.lastHeartbeatTime ? new Date(ready.lastHeartbeatTime).getTime() : 0;
+        if (ready?.status === "True" && beat >= since) return;
       } catch {
-        // Not registered yet.
+        // Not registered or not reachable yet.
       }
       await new Promise((r) => setTimeout(r, 1000));
     }
-    throw new Error("vkubelet did not register the node \"virtax\" within 60 s; see its log.");
+    throw new Error(`vkubelet did not report node "virtax" Ready within ${timeoutMs / 1000} s; see ${cluster.logPath}.`);
   }
 
-  private async removeMachine(machineId: string): Promise<void> {
+  async untilRunning(machineId: MachineId, timeoutMs = 180_000): Promise<Machine> {
+    try {
+      return await this.client.machine.until(machineId, "running", { signal: AbortSignal.timeout(timeoutMs) });
+    } catch (error) {
+      const m = await this.client.machine.get(machineId).catch(() => undefined);
+      const reason = m?.waiting ?? m?.calledOff?.why ?? (error instanceof Error ? error.message : String(error));
+      throw new Error(`Machine ${machineId} did not start within ${timeoutMs / 1000}s: ${reason}`);
+    }
+  }
+
+  async removeMachine(machineId: string): Promise<void> {
     const mid = id.machine(machineId);
     try {
       const m = await this.client.machine.get(mid);
@@ -230,7 +276,7 @@ export class PodClusters {
 }
 
 /** This computer's first non-internal IPv4 address (reported as the virtual node's address). */
-function hostAddress(): string {
+export function hostAddress(): string {
   for (const addrs of Object.values(networkInterfaces())) {
     for (const a of addrs ?? []) {
       if (a.family === "IPv4" && !a.internal) return a.address;

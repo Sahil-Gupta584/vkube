@@ -18,7 +18,8 @@ export interface KubeletRunner {
 export interface KubeletLaunch {
   readonly cluster: string;
   readonly cliPath: string;
-  readonly stateFile: string;
+  /** vkube's state directory, passed to `vkube --state`. */
+  readonly stateDir: string;
   readonly logPath: string;
   /** Where the Virtax API address and key are kept for the service (mode 0600). */
   readonly envFile: string;
@@ -65,7 +66,7 @@ export async function startKubelet(l: KubeletLaunch): Promise<KubeletRunner> {
       "[Service]",
       `User=${userInfo().username}`,
       `EnvironmentFile=${l.envFile}`,
-      `ExecStart=${process.execPath} ${l.cliPath} --state ${l.stateFile} kubelet ${l.cluster}`,
+      `ExecStart=${process.execPath} ${l.cliPath} --state ${l.stateDir} kubelet ${l.cluster}`,
       "Restart=always",
       "RestartSec=2",
       `StandardOutput=append:${l.logPath}`,
@@ -89,7 +90,7 @@ export async function startKubelet(l: KubeletLaunch): Promise<KubeletRunner> {
   }
 
   const log = await open(l.logPath, "a");
-  const child = spawn(process.execPath, [l.cliPath, "--state", l.stateFile, "kubelet", l.cluster], {
+  const child = spawn(process.execPath, [l.cliPath, "--state", l.stateDir, "kubelet", l.cluster], {
     detached: true,
     stdio: ["ignore", log.fd, log.fd],
     env: { ...process.env, VIRTAX_API: l.virtaxApi, ...(l.virtaxApiKey ? { VIRTAX_API_KEY: l.virtaxApiKey } : {}) },
