@@ -74,8 +74,19 @@ export class VKubelet {
   }
 
   async start(): Promise<void> {
-    await this.registerNode();
-    await this.renewLease();
+    // Retry the first registration: the API server may still be starting, and a crash here
+    // would leave the node NotReady with nothing to bring it back.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.registerNode();
+        await this.renewLease();
+        break;
+      } catch (error) {
+        if (attempt >= 30 || this.stopped) throw error;
+        this.log(`registering the node failed (try ${attempt}): ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
     this.every(LEASE_EVERY_MS, () => this.renewLease());
     this.every(NODE_STATUS_EVERY_MS, () => this.writeNodeStatus());
     this.every(RECONCILE_EVERY_MS, () => this.reconcile());
@@ -168,22 +179,29 @@ export class VKubelet {
 
   private async renewLease(): Promise<void> {
     const namespace = "kube-node-lease";
-    const spec = {
-      holderIdentity: this.nodeName,
-      leaseDurationSeconds: LEASE_SECONDS,
-      renewTime: new Date(),
-    };
+    // The client serializes Date with milliseconds, but a Lease's renewTime is a MicroTime that
+    // the API server only accepts with 6 fractional digits; a merge patch sends the string as is.
+    const renewTime = new Date().toISOString().replace(/\.(\d{3})Z$/, ".$1000Z");
     try {
-      const lease = await this.coordination.readNamespacedLease({ name: this.nodeName, namespace });
-      lease.spec = { ...lease.spec, ...spec };
-      await this.coordination.replaceNamespacedLease({ name: this.nodeName, namespace, body: lease });
+      await this.coordination.readNamespacedLease({ name: this.nodeName, namespace });
     } catch (error) {
       if (!isNotFound(error)) throw error;
       await this.coordination.createNamespacedLease({
         namespace,
-        body: { metadata: { name: this.nodeName, namespace }, spec },
+        body: {
+          metadata: { name: this.nodeName, namespace },
+          spec: { holderIdentity: this.nodeName, leaseDurationSeconds: LEASE_SECONDS },
+        },
       });
     }
+    await this.coordination.patchNamespacedLease(
+      {
+        name: this.nodeName,
+        namespace,
+        body: { spec: { holderIdentity: this.nodeName, leaseDurationSeconds: LEASE_SECONDS, renewTime } },
+      },
+      mergePatch,
+    );
   }
 
   // ---- pods ---------------------------------------------------------------------------
