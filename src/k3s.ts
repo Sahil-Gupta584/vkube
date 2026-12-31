@@ -225,22 +225,26 @@ export interface ClusterHealth {
 
 /**
  * Brings the cluster's Kubernetes state in line with its VMs, then waits until it is healthy:
- * 1. deletes Node objects that are not one of `expectedNodeNames` (copied in from a snapshot
+ * 1. deletes Node objects that are not one of `expected` (copied in from a snapshot
  *    or left by an older vkube),
  * 2. force-deletes pods bound to nodes that no longer exist, so their controllers recreate them,
  * 3. requires every expected node to be Ready with its node lease renewed AFTER the check began
  *    (a Ready status copied from a snapshot alone does not count),
- * 4. requires a Ready CoreDNS pod on one of the expected nodes.
+ * 4. requires every node's InternalIP and flannel public-ip to be the node's current VM address
+ *    (after a fork they start as the parent's, which would route pods and kubelet calls there),
+ * 5. requires a Ready CoreDNS pod on one of the expected nodes.
  */
 export async function waitForClusterHealthy(
   client: Client,
   serverMachineId: MachineId,
-  expectedNodeNames: readonly string[],
+  expected: readonly { name: string; ip: string }[],
   timeoutSec = 150,
 ): Promise<ClusterHealth> {
-  const expected = expectedNodeNames.map(sq).join(" ");
+  const names = expected.map((n) => sq(n.name)).join(" ");
+  const ips = expected.map((n) => sq(n.ip)).join(" ");
   const script = [
-    `EXPECTED=(${expected})`,
+    `EXPECTED=(${names})`,
+    `IPS=(${ips})`,
     `in_expected() { for e in "\${EXPECTED[@]}"; do [ "$1" = "$e" ] && return 0; done; return 1; }`,
     `START=$(date -u +%s); DEADLINE=$((START + ${Math.max(10, Math.floor(timeoutSec))}))`,
     `while :; do`,
@@ -253,11 +257,16 @@ export async function waitForClusterHealthy(
     `    if [ -n "$node" ] && ! in_expected "$node"; then kubectl -n "$ns" delete pod "$pod" --force --grace-period=0 >/dev/null 2>&1 || true; fi`,
     `  done`,
     `  ok=1; detail=""`,
-    `  for n in "\${EXPECTED[@]}"; do`,
+    `  for i in "\${!EXPECTED[@]}"; do`,
+    `    n=\${EXPECTED[$i]}; want=\${IPS[$i]}`,
     `    ready=$(kubectl get node "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)`,
+    `    addr=$(kubectl get node "$n" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null || true)`,
+    `    flip=$(kubectl get node "$n" -o jsonpath='{.metadata.annotations.flannel\\.alpha\\.coreos\\.com/public-ip}' 2>/dev/null || true)`,
     `    renew=$(kubectl -n kube-node-lease get lease "$n" -o jsonpath='{.spec.renewTime}' 2>/dev/null || true)`,
     `    renewed=0; [ -n "$renew" ] && renewed=$(date -u -d "$renew" +%s 2>/dev/null || echo 0)`,
-    `    if [ "$ready" != "True" ] || [ "$renewed" -lt "$START" ]; then ok=0; detail="$detail node $n ready=\${ready:-none} lease=\${renew:-none};"; fi`,
+    `    if [ "$ready" != "True" ] || [ "$renewed" -lt "$START" ] || [ "$addr" != "$want" ] || [ "$flip" != "$want" ]; then`,
+    `      ok=0; detail="$detail node $n ready=\${ready:-none} lease=\${renew:-none} ip=\${addr:-none} flannel=\${flip:-none} want=$want;"`,
+    `    fi`,
     `  done`,
     `  dns=$(kubectl -n kube-system get pods -l k8s-app=kube-dns -o jsonpath='{range .items[*]}{.spec.nodeName} {.status.conditions[?(@.type=="Ready")].status}{"\\n"}{end}' 2>/dev/null |`,
     `    while read -r node r; do if in_expected "$node" && [ "$r" = "True" ]; then echo yes; fi; done | head -n 1)`,

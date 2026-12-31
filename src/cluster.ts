@@ -254,7 +254,7 @@ export class VKubeEngine {
       const health = await waitForClusterHealthy(
         this.client,
         serverMachineId!,
-        createdNodes.map((n) => n.nodeName!),
+        createdNodes.map((n) => ({ name: n.nodeName!, ip: n.ip! })),
       );
       if (!health.ok) {
         throw new Error(`k3s did not become healthy: ${health.detail}`);
@@ -704,14 +704,17 @@ export class VKubeEngine {
     });
   }
 
-  /** Runs the health check against a cluster's server, expecting exactly `nodes`. */
+  /** Runs the health check against a cluster's server, expecting exactly `nodes` at their IPs. */
   private checkHealth(
     serverNode: ClusterNode,
     nodes: readonly ClusterNode[],
     clusterName?: string,
   ): Promise<ClusterHealth> {
-    const names = nodes.map((n) => (clusterName ? nodeNameOf(clusterName, n) : n.nodeName!));
-    return waitForClusterHealthy(this.client, id.machine(serverNode.machineId), names);
+    const expected = nodes.map((n) => ({
+      name: clusterName ? nodeNameOf(clusterName, n) : n.nodeName!,
+      ip: n.ip!,
+    }));
+    return waitForClusterHealthy(this.client, id.machine(serverNode.machineId), expected);
   }
 
   private async spawnNodesFromSnapshot(params: {
