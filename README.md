@@ -76,12 +76,12 @@ npm test                          # unit tests
 export VIRTAX_API=172.31.255.251  # a single-node Virtax install's API
 export VIRTAX_API_KEY=...         # e.g. $(cat ~/virtax-one/.virtax-state/api-key)
 node dist/src/cli.js create demo
-bash test/e2e-pods.sh             # end-to-end check against the live cluster
+bash test/e2e.sh                  # end-to-end check against live Virtax
 ```
 
 ## Verified live
 
-On Virtax 0.1.28, a single-node install on a 4 vCPU / 16 GiB VM, with `test/e2e-pods.sh`:
+On Virtax 0.1.28, a single-node install on a 4 vCPU / 16 GiB VM, with `test/e2e.sh`:
 node Ready, pods Running as VMs, nginx answering on its pod IP, a second pod VM reaching the
 Service by name, scaling, deleting a pod (no stuck `Terminating`, VM removed, pod replaced),
 deleting the Deployment removing every VM, and `destroy` leaving nothing behind.
