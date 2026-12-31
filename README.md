@@ -13,8 +13,8 @@ Virtax lets you snapshot and clone **one** VM — but real Kubernetes (`k3s`) ap
 ## What `vkube` + `vxtop` Does
 
 1. **Coordinated multi-VM snapshots (`vkube save`)** — quiesces worker nodes then the control plane (etcd snapshot + `sync`), captures one Virtax `point` per node in parallel (with conflict retry and optional pinning).
-2. **Split-brain-safe cluster forking (`vkube fork`)** — creates a brand-new isolated Virtax private `network`, copies every attached disk from each node's `point`, boots all VMs from memory checkpoints, regenerates `/etc/machine-id` + k3s peer config, and verifies real Kubernetes health (`kubectl get nodes` + CoreDNS replicas).
-3. **Fast rollback (`vkube rollback`)** — replaces broken cluster nodes from a saved snapshot, checks k3s health, and cleans up the broken VMs and disk copies.
+2. **Split-brain-safe cluster forking (`vkube fork`)** — creates a brand-new isolated Virtax private `network`, copies every attached disk from each node's `point`, boots all VMs from memory checkpoints, regenerates `/etc/machine-id`, restarts k3s on each VM's new address under the same node names, and waits until every node is Ready on its own IP with CoreDNS running.
+3. **Fast rollback (`vkube rollback`)** — replaces broken cluster nodes from a saved snapshot, and removes the broken VMs and disk copies only once the replacements are healthy.
 4. **Whole-cluster sleep & wake (`vkube sleep` / `wake`)** — hibernates and wakes every VM in a cluster as one unit.
 5. **`vxtop` live console (`vkube ui`)** — single-process Node server serving the built React dashboard with a live cluster fork tree, action buttons, event/latency log, and strictly real RAM metrics (`proc-smaps` on Linux workers, or `virtax-api` remotely).
 
@@ -37,38 +37,55 @@ vkube/
 ├── guest/
 │   ├── guest-service.ts  # Native Virtax serveGuestService lifecycle hooks
 │   ├── host-service.ts   # Native Virtax hostServiceRuntime /whois service
-│   └── k3s-setup.sh      # k3s server/agent bootstrap + sample workload
+│   ├── k3s-setup.sh      # k3s server/agent bootstrap + sample workload
+│   └── stateful-counter.yaml  # Demo app: counter on a PVC behind NodePort 30080 (used by the e2e check)
 ├── bench/
 │   ├── bench.ts          # End-to-end live timing + RAM benchmark script
 │   └── break-demo.sh     # Reproduces a CoreDNS nodeSelector outage on a forked cluster
 └── test/
-    └── vkube.test.ts     # Unit tests (topology, token, smaps parser, atomic store)
+    ├── vkube.test.ts     # Unit tests (topology, token, status, smaps parser, atomic store)
+    └── e2e-live.sh       # End-to-end check against a live Virtax cluster (22 checks)
 ```
 
 ---
 
-## Verified Live Results (Virtax `0.1.21`, nested 2 vCPU / 8 GiB Ubuntu VM)
+## Verified Live Results (Virtax `0.1.28`, single-node install on a 4 vCPU / 16 GiB VM)
 
-| Operation | Latency | Notes |
+Measured on 31 Dec 2026 with `test/e2e-live.sh` (22 of 22 checks pass), 2-node clusters of 1 vCPU / 2 GiB VMs:
+
+| Operation | Latency | What the test checks afterwards |
 |---|---:|---|
-| `vkube create staging --nodes 2 --cpus 1 --memory 2` | **175.00 s** | Cold boot + apt + `k3s v1.31.4+k3s1` + CoreDNS |
-| `vkube save staging pre-upgrade --pin` | **12.07 s** | 2 CoW points (VMM pause was `721 µs` on `cp-1`) |
-| `vkube fork staging test-upg --from pre-upgrade` | **38.06 s** | **4.6× faster** than cold create; isolated net + identity rebind |
-| `vkube rollback test-upg --to pre-upgrade` | **38.16 s** | Recovered from injected CoreDNS `nodeSelector` outage |
-| `vkube sleep test-upg` | **1.22 s** | Hibernated full 2-node cluster |
-| `vkube wake test-upg` | **2.38 s** | Woke full 2-node cluster to `running` + healthy |
+| `vkube create vt --nodes 2 --cpus 1 --memory 2` | **60 s** | Nodes are exactly `cp-1`, `w-1`, both Ready; CoreDNS Ready |
+| `vkube save vt snap1` | **2 s** | 2 CoW memory+disk points |
+| `vkube fork vt vtf --from snap1` | **85 s** | Same node names, own IPs (Node objects match the VMs), CoreDNS Ready, `kubectl exec` works, the stateful app's data (count=42) came along, and a write in the fork doesn't reach the parent |
+| `vkube break vtf` | **1 s** | Fork's CoreDNS down, parent's still Ready |
+| `vkube rollback vtf --to snap1` | **84 s** | Nodes Ready, CoreDNS Ready again, app data back to the snapshot's 42 |
+| `vkube sleep vtf` / `wake vtf` | **1 s / 12 s** | After wake: nodes Ready, app data intact (wake includes the health check) |
+| `vkube create` that can't fit | fails | Leaves no machine, disk or network behind |
+| `vkube destroy` | **1 s** | Nothing left on Virtax |
 
-- **Real kernel RAM (`proc-smaps` `Pss`):** 4 running `k3s` VMs (`8.00 GiB` provisioned across `staging` + `test-upg`) saved **5.24–5.74 GiB (65–72%)** via copy-on-write memory sharing (and **5.83 GiB / 73%** while `test-upg` slept).
-- **Isolation verified:** `staging` stayed `10.192.0.2/3` (`coredns 1/1`), `test-upg` got `10.192.0.4/5` on a separate Virtax network with zero stale parent nodes.
+Fork and rollback spend about half their time waiting until Virtax and each new VM agree on its new address: a machine started from a point can briefly still hold its parent's address, and starting k3s then would register the fork's nodes under the parent's IPs.
 
 ### Real Virtax + k3s Issues Solved
 1. **No systemd inside OCI microVMs:** downloads `k3s` binary directly and launches via `setsid` with `--snapshotter=native --flannel-backend=host-gw`.
 2. **Post-fork `cgroup2` unmount:** `rebindForkedNode` remounts `/sys/fs/cgroup` before restarting `k3s`.
 3. **Process rename on `k3s`:** kills `k3s`, `k3s-server`, and `k3s-agent` via `pkill -x` (never `pkill -f`, avoiding self-kill and port `6444` conflicts).
-4. **Forked identity & split-brain:** regenerates `/etc/machine-id`, sets `--node-name` + new `--node-ip`/`--tls-san`, prunes stale parent nodes, and places each fork on its own Virtax network.
-5. **Real RAM mapping:** parses `/proc/<pid>/smaps_rollup` (`Pss`, `Private_*`, `Shared_*`) for active `virtax-vmm` processes and maps sockets via `/run/virtax/vmm/vmm.<hex>.log`.
+4. **Forked identity & split-brain:** regenerates `/etc/machine-id`, restarts k3s on the new `--node-ip`/`--tls-san` and places each fork on its own Virtax network.
+5. **Stable node names:** nodes register as `cp-1`, `w-1`, … and keep those names in every fork and rollback, so pods and `local-path` volumes stay bound to their nodes.
+6. **Stale state copied from a snapshot:** the health check prunes stray Node objects and pods on deleted nodes, and only counts a node as healthy once its lease was renewed after the check began and its InternalIP and flannel public-ip are its current VM address.
+7. **The parent's address in a fresh fork:** waits until Virtax and the guest agree on the new address before restarting k3s.
+8. **`kubectl exec` broken by `XDG_RUNTIME_DIR`:** the login shell vkube runs k3s from sets `/run/user/0`, which doesn't exist; runc then fails every exec. It is unset before k3s starts.
+9. **Failures part-way:** `create`, `fork` and `rollback` remove the VMs, disks and network they made when they fail; `rollback` only removes the old VMs once the replacements are healthy; `wake` reports a VM that doesn't wake instead of waiting forever.
+10. **Real RAM mapping:** parses `/proc/<pid>/smaps_rollup` (`Pss`, `Private_*`, `Shared_*`) for active `virtax-vmm` processes and maps sockets via `/run/virtax/vmm/vmm.<hex>.log` (shown by `ls` only when those kernel counters are readable).
 
-*(Note: timings above were captured on a nested 2 vCPU / 8 GiB cloud VM; bare-metal NVMe/TCP hosts will be faster.)*
+### Known limitations
+- **kubeconfigs point at the clusters' private addresses** (`10.192.x.x`), so `kubectl` works from the Virtax server, not from another computer.
+- **Waking a VM with a long history can fail on Virtax:** after many saves, forks and hibernations, one control-plane VM failed to resume with `Invalid argument (os error 22)` from the worker. Fresh clusters sleep and wake reliably; a cluster that can't wake is rebuilt with `vkube rollback`.
+- **Memory:** a fork can use up to twice its memory on the worker while its pages are copied, so leave room.
+- **State lives in `~/.vkube/state.json`** on the machine that runs vkube; `vkube ls` compares it with Virtax and marks VMs that are gone or stopped.
+
+### Built during the hackathon
+The git history starts on 29 Dec 2026, inside the hackathon (21 Dec 2026 – 2 Jan 2027), and every line of this repository is in it.
 
 ---
 
@@ -105,6 +122,9 @@ npm start
 
 # Run live benchmarks
 npm run bench
+
+# Run the end-to-end check (on the Virtax server; needs vx and ~8 GiB free)
+bash test/e2e-live.sh
 ```
 
 ## License

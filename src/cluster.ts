@@ -40,6 +40,8 @@ import type {
 
 /** How long a whole-cluster wake waits for each VM before reporting it as failed. */
 const WAKE_TIMEOUT_MS = 120_000;
+/** How long a new VM may take to reach `running` before the operation gives up and cleans up. */
+const START_TIMEOUT_MS = 180_000;
 
 function ipOf(machine: Machine): string | undefined {
   const net = machine.devices.find((d) => d.kind === "net");
@@ -212,7 +214,7 @@ export class VKubeEngine {
         });
         created.machines.push(machine.id);
 
-        const running = await this.client.machine.until(machine.id, "running");
+        const running = await this.untilRunning(machine.id);
         const nodeIp = ipOf(running);
         if (!nodeIp) throw new Error(`Machine ${running.id} has no address on ${network.id}.`);
 
@@ -806,7 +808,7 @@ export class VKubeEngine {
       });
       created.machines.push(createdMachine.id);
 
-      const running = await this.client.machine.until(createdMachine.id, "running");
+      const running = await this.untilRunning(createdMachine.id);
       const nodeIp = await this.settledIp(running.id);
       if (snapNode.role === "server") serverIp = nodeIp;
       if (!serverIp) throw new Error(`Snapshot "${snapshot.name}" has no server node.`);
@@ -838,6 +840,22 @@ export class VKubeEngine {
     }
 
     return out;
+  }
+
+  /**
+   * Waits until a new VM runs, at most `START_TIMEOUT_MS`. A VM Virtax can't start (it retries
+   * and backs off for ever) fails the operation with Virtax's own reason instead of hanging it.
+   */
+  private async untilRunning(machineId: MachineId): Promise<Machine> {
+    try {
+      return await this.client.machine.until(machineId, "running", {
+        signal: AbortSignal.timeout(START_TIMEOUT_MS),
+      });
+    } catch (error) {
+      const m = await this.client.machine.get(machineId).catch(() => undefined);
+      const reason = m?.waiting ?? m?.calledOff?.why ?? (error instanceof Error ? error.message : String(error));
+      throw new Error(`Machine ${machineId} did not start within ${START_TIMEOUT_MS / 1000}s: ${reason}`);
+    }
   }
 
   /**
