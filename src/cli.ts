@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { Command } from "commander";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { load, dump } from "js-yaml";
 import { fileURLToPath } from "node:url";
 import { Clusters, ipOf } from "./clusters.js";
 import { fork, save, sleep, wake } from "./lifecycle.js";
@@ -205,58 +206,40 @@ program
   .action(async (name: string) => {
     await withClusters(async (clusters) => {
       const cluster = await clusters.require(name);
+      const contextName = `vkube-${name}`;
       const kubeDir = resolve(homedir(), ".kube");
       const kubeConfigPath = resolve(kubeDir, "config");
       await mkdir(kubeDir, { recursive: true });
 
-      // Read the cluster's kubeconfig
-      const clusterKc = await readFile(cluster.kubeconfigPath, "utf8");
+      // Parse the cluster's kubeconfig
+      const srcYaml = readFileSync(cluster.kubeconfigPath, "utf8");
+      const src = load(srcYaml) as Record<string, unknown[]>;
 
-      // Parse the existing ~/.kube/config, or start from scratch
-      let existing = "";
-      try { existing = await readFile(kubeConfigPath, "utf8"); } catch { /* not found */ }
+      // Rename all entries to contextName
+      const rename = (arr: unknown[]) => arr.map((item) => {
+        const e = item as Record<string, unknown>;
+        const inner = e[Object.keys(e).find((k) => k !== "name")!] as Record<string, unknown>;
+        // fix cluster/user/context references inside the inner object
+        for (const k of ["cluster", "user"]) if (inner[k] === "default") inner[k] = contextName;
+        return { ...e, name: contextName };
+      });
 
-      // Merge: remove any existing vkube entry for this cluster, then append
-      const contextName = `vkube-${name}`;
-      if (existing) {
-        // Strip existing vkube-<name> cluster/user/context blocks
-        existing = existing
-          .replace(new RegExp(`- cluster:\\s*\\n(?:[ \\t]+.*\\n)*?[ \\t]+name: ${contextName}\\n`, "gm"), "")
-          .replace(new RegExp(`- context:\\s*\\n(?:[ \\t]+.*\\n)*?[ \\t]+name: ${contextName}\\n`, "gm"), "")
-          .replace(new RegExp(`- name: ${contextName}\\n(?:[ \\t]+.*\\n)*?  user:.*\\n`, "gm"), "");
-      }
+      const newClusters = rename(src["clusters"] as unknown[]);
+      const newUsers = rename(src["users"] as unknown[]);
+      const newContexts = rename(src["contexts"] as unknown[]);
 
-      // Re-label the cluster's kubeconfig entries to contextName
-      const renamed = clusterKc
-        .replace(/name: default/g, `name: ${contextName}`)
-        .replace(/cluster: default/g, `cluster: ${contextName}`)
-        .replace(/user: default/g, `user: ${contextName}`);
+      // Load existing ~/.kube/config or start fresh
+      let global: Record<string, unknown> = { apiVersion: "v1", kind: "Config", clusters: [], users: [], contexts: [], "current-context": "" };
+      try { global = load(readFileSync(kubeConfigPath, "utf8")) as Record<string, unknown>; } catch { /* not found */ }
 
-      // Extract clusters/users/contexts blocks from renamed kubeconfig
-      const extract = (key: string, src: string) => {
-        const m = src.match(new RegExp(`^${key}:(\\n(?:[ \\t].*\\n?)*)`, "m"));
-        return m ? m[1] : "\n";
-      };
+      // Remove old entries for this context then add new ones
+      const filter = (arr: unknown[]) => (arr ?? []).filter((e) => (e as Record<string, unknown>)["name"] !== contextName);
+      global["clusters"] = [...filter(global["clusters"] as unknown[]), ...newClusters];
+      global["users"] = [...filter(global["users"] as unknown[]), ...newUsers];
+      global["contexts"] = [...filter(global["contexts"] as unknown[]), ...newContexts];
+      global["current-context"] = contextName;
 
-      if (!existing) {
-        // Write a fresh config
-        const fresh = renamed.replace(/^current-context:.*$/m, `current-context: ${contextName}`);
-        await writeFile(kubeConfigPath, fresh, { mode: 0o600 });
-      } else {
-        // Append clusters/users/contexts entries and set current-context
-        const addClusters = extract("clusters", renamed);
-        const addUsers = extract("users", renamed);
-        const addContexts = extract("contexts", renamed);
-
-        let merged = existing.trim() + "\n";
-        merged = merged.replace(/^(clusters:)([\s\S]*?)(?=\n\w|\n$|$)/m, `$1$2${addClusters}`);
-        merged = merged.replace(/^(users:)([\s\S]*?)(?=\n\w|\n$|$)/m, `$1$2${addUsers}`);
-        merged = merged.replace(/^(contexts:)([\s\S]*?)(?=\n\w|\n$|$)/m, `$1$2${addContexts}`);
-        merged = merged.replace(/^current-context:.*$/m, `current-context: ${contextName}`);
-        if (!merged.includes("current-context:")) merged += `\ncurrent-context: ${contextName}\n`;
-        await writeFile(kubeConfigPath, merged, { mode: 0o600 });
-      }
-
+      await writeFile(kubeConfigPath, dump(global), { mode: 0o600 });
       console.log(`Switched to cluster "${name}" (context: ${contextName})`);
       console.log(`kubectl is now talking to: ${cluster.controlIp}`);
     });
