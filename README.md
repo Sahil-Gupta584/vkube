@@ -1,6 +1,5 @@
-# vkube
-
-**Kubernetes on [Virtax](https://virtax.dev) where every pod is its own Virtax VM.**
+<h1 align="center">vkube</h1>
+<p align="center"><sub>Managed k8s for <a href="https://virtax.dev">Virtax</a></sub></p>
 
 `vkube` makes and manages clusters, the way `kind` does. You run workloads with plain `kubectl`.
 Each pod boots as a Virtax microVM from the pod's image, with its own kernel, so pods are
@@ -81,20 +80,10 @@ vkube destroy copy && vkube destroy demo
 | `vkube kubeconfig <name>` | The kubeconfig's path |
 | `vkube destroy <name>` (`delete`, `down`) | Removes vkubelet, every VM, disk and snapshot of the cluster, and its network |
 
-## Setup
-
-Run vkube on the Linux server Virtax runs on (the cluster's VMs have private addresses that only
-it reaches). It needs Node 22+, `kubectl`, a Virtax API key, and passwordless `sudo` to install
-the vkubelet service.
+## Install
 
 ```bash
-npm install
-npm run build
-npm test                          # unit tests
-export VIRTAX_API=172.31.255.251  # a single-node Virtax install's API
-export VIRTAX_API_KEY=...         # e.g. $(cat ~/virtax-one/.virtax-state/api-key)
-node dist/src/cli.js create demo
-bash test/e2e.sh                  # end-to-end check against live Virtax
+npm i -g vkube-cli
 ```
 
 ## Verified live
@@ -124,17 +113,8 @@ and PVCs (data survives the pod being replaced; a fork has its own copy of the d
   ClusterIPs don't route anywhere: use the names.
 - `kubectl attach`, `port-forward` and `cp`; NetworkPolicy; DaemonSets.
 - `kubectl logs` of a finished pod: Virtax keeps a VM's logs only while it runs.
-- Auto-sleeping idle pods: needs a Virtax host with `--wakes` and a DNS name (see TASKS.md).
+- Auto-sleeping idle pods: needs a Virtax host with `--wakes` and a DNS name.
 
 `vkube expose <name>` gives the API server a Virtax public port and writes a kubeconfig for
 other computers (`--via host:port` when they reach it through a forward). Without it, kubectl
 runs on the Virtax server.
-
-## Built during the hackathon
-
-The git history starts on 29 Dec 2026, inside the hackathon (21 Dec 2026 – 2 Jan 2027), and every
-line of this repository is in it. [TASKS.md](TASKS.md) lists the work with its live test results.
-
-## License
-
-MIT
